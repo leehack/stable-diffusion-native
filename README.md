@@ -663,8 +663,9 @@ The fixed master-1104 source candidate has its
 [migration decisions, ABI proof and pending qualification gates](docs/upstream_1104_qualification.md).
 The [1017 record](docs/upstream_1017_qualification.md) and
 [982 inventory](docs/upstream_982_qualification.md) preserve earlier evidence.
-Six [owned patches](patches/README.md) remain applied: pickle spans, ZIP lookup,
-FP8 load/fit, LoRA fallback, intrinsic tiny-decoder policy and loader scratch.
+Seven [owned patches](patches/README.md) remain applied: pickle spans, ZIP lookup,
+FP8 load/fit, LoRA fallback, intrinsic tiny-decoder policy, loader scratch and
+required LoRAs.
 The two ggml Apple allocator backports remain historical controls; this exact
 candidate selects upstream's equivalent allocation/free sources experimentally.
 They are not declared retired: original iOS causal qualification is pending.
@@ -778,6 +779,26 @@ SD_FULL_VAE_MODEL=<sd-turbo.gguf> python3 -m unittest discover -s tests
 -p test_decoder_policy_runtime.py`. It runs unchanged and refreshed SDXS,
 refuses the SDXS-to-SD-Turbo replacement, and keeps an unrestricted reload
 control on CPU and the available Metal backend.
+
+### Required LoRAs
+
+`sd_dart_generate_image_required_loras_v1(ctx, params, images, count)` is
+`sd_dart_generate_image()` for a caller that must not get an image without
+the LoRAs it asked for. stable-diffusion.cpp warns and generates without a
+LoRA that cannot be registered or loaded, has no tensor for any model
+component, or changes no weight because its tensors match no model tensor or
+only incompatible shapes. This export fails the generation instead, with no
+images, and `sd_dart_last_error()` names the LoRA's path. A LoRA that changes
+some weights passes; the log reports the tensors it left unused. Both apply
+modes are covered: `at_runtime` refuses a LoRA without tensors before
+sampling, a LoRA that matches nothing is known only once the model has run.
+A context can switch between this export and `sd_dart_generate_image()` with
+the same LoRAs without applying them again. The versioned export is the
+capability probe; this is the owner prerequisite for
+[llamadart #1223](https://github.com/leehack/llamadart/issues/1223). Run
+`SD_LORA_REQUIRED_TARGET=<target> python3 -m unittest discover -s tests
+-p test_lora_required_runtime.py`; it builds its model and LoRAs, nothing is
+downloaded.
 
 The full-VAE iPhone decode is addressed by the graph split ("Graph
 splitting"), which the same issue qualifies on a physical iPhone.

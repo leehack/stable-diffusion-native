@@ -1,0 +1,219 @@
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -4,6 +4,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <iterator>
++#include <map>
+ #include <mutex>
+ #include <tuple>
+ #include <unordered_set>
+@@ -36,6 +37,15 @@
+     return true;
+ }
+ 
++// A set that differs only in which LoRAs are required applies the same weights.
++static bool lora_specs_equal_except_required(const std::vector<ModelManager::LoraSpec>& lhs,
++                                             std::vector<ModelManager::LoraSpec> rhs) {
++    for (size_t i = 0; i < lhs.size() && i < rhs.size(); ++i) {
++        rhs[i].required = lhs[i].required;
++    }
++    return lora_specs_equal(lhs, rhs);
++}
++
+ static std::string lora_id(const ModelManager::LoraSpec& lora) {
+     return lora.is_high_noise ? "|high_noise|" + lora.path : lora.path;
+ }
+@@ -102,9 +112,55 @@
+     return supported;
+ }
+ 
++// sd_dart_generate_image_required_loras_v1() (patches/lora_required_v1.patch):
++// how many tensors each LoRA applied immediately since the manager's LoRA set
++// last changed. A weight merged in an earlier generation stays merged, so the
++// count is kept across generations of one set.
++namespace {
++struct LoraAppliedCounts {
++    std::mutex mutex;
++    std::map<std::pair<const ModelManager*, ModelLoader::FileId>, size_t> counts;
++};
++
++LoraAppliedCounts& lora_applied_counts() {
++    // Never destroyed: a generation can still run while exit() destroys statics.
++    static auto* value = new LoraAppliedCounts();
++    return *value;
++}
++
++void forget_lora_applied_counts(const ModelManager* manager) {
++    auto& state = lora_applied_counts();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    auto it = state.counts.lower_bound({manager, ModelLoader::FileId{}});
++    while (it != state.counts.end() && it->first.first == manager) {
++        it = state.counts.erase(it);
++    }
++}
++}  // namespace
++
++// The LoRA tensors that changed a model weight: applied, less those skipped as
++// incompatible with the weight's shape.
++size_t sd_dart_lora_tensors_applied(const LoraModel& lora) {
++    size_t applied = 0;
++    for (const auto& name : lora.applied_lora_tensors) {
++        if (lora.skipped_incompatible_lora_tensors.count(name) == 0) {
++            applied++;
++        }
++    }
++    return applied;
++}
++
++size_t sd_dart_lora_tensors_applied_immediately(const ModelManager* manager, ModelLoader::FileId file_id) {
++    auto& state = lora_applied_counts();
++    std::lock_guard<std::mutex> lock(state.mutex);
++    const auto found = state.counts.find({manager, file_id});
++    return found == state.counts.end() ? 0 : found->second;
++}
++
+ ModelManager::~ModelManager() {
+     release_all();
+     release_prefetch();
++    forget_lora_applied_counts(this);
+ }
+ 
+ void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensors) {
+@@ -118,8 +174,10 @@
+     for (auto spec : loras) {
+         const std::string prefix = spec.is_high_noise ? "lora.model.high_noise_" : "lora.";
+         if (!candidate.add_file(spec.path, prefix, &spec.file_id, false, ModelLoader::FileScope::Isolated)) {
+-            if (spec.required)
++            if (spec.required) {
++                LOG_ERROR("cannot register required LoRA source '%s'", spec.path.c_str());
+                 return false;
++            }
+             LOG_WARN("cannot register LoRA source '%s'", spec.path.c_str());
+             continue;
+         }
+@@ -155,9 +213,16 @@
+         LOG_ERROR("cannot change LoRA configuration during execution");
+         return false;
+     }
++    // Keep the merged weights and their applied counts: the conditioning cache
++    // can hold a text encoder output computed with them.
++    if (lora_version_ == version && lora_specs_equal_except_required(loras_, loras)) {
++        loras_ = std::move(loras);
++        return true;
++    }
+     loras_        = std::move(loras);
+     lora_version_ = version;
+     current_lora_epoch_++;
++    forget_lora_applied_counts(this);
+     reset_lora_applied_params();
+     return true;
+ }
+@@ -768,6 +833,11 @@
+             lora->multiplier = lora_spec.multiplier;
+             if (!lora->apply(group.model_tensors, all_tensor_names, lora_version_, n_threads_, false))
+                 return false;
++            {
++                auto& state = lora_applied_counts();
++                std::lock_guard<std::mutex> lock(state.mutex);
++                state.counts[{this, lora_spec.file_id}] += sd_dart_lora_tensors_applied(*lora);
++            }
+             lora->release_loaded_tensors();
+         }
+ 
+--- a/src/pipeline/diffusion_engine.cpp
++++ b/src/pipeline/diffusion_engine.cpp
+@@ -1880,8 +1880,43 @@
+     }
+ }
+ 
++// Implemented by the owner wrapper and patches/lora_required_v1.patch.
++bool sd_dart_required_loras_active();
++size_t sd_dart_lora_tensors_applied(const LoraModel& lora);
++size_t sd_dart_lora_tensors_applied_immediately(const ModelManager* manager, ModelLoader::FileId file_id);
++
++// The caller's LoRAs of a sd_dart_generate_image_required_loras_v1() call are
++// the first `lora_count` entries of conditioning_loras_.
++static bool runtime_lora_has_tensors(const StableDiffusionGGML& sd, const ModelManager::LoraSpec& spec) {
++    return std::any_of(sd.runtime_lora_models.begin(), sd.runtime_lora_models.end(), [&](const auto& entry) {
++        return entry.model != nullptr && entry.matches(spec);
++    });
++}
++
++bool sd_dart_required_loras_applied(const StableDiffusionGGML& sd, uint32_t lora_count) {
++    for (uint32_t i = 0; i < lora_count && i < sd.conditioning_loras_.size(); i++) {
++        const auto& spec = sd.conditioning_loras_[i];
++        size_t applied   = 0;
++        if (sd.apply_lora_immediately) {
++            applied = sd_dart_lora_tensors_applied_immediately(sd.model_manager.get(), spec.file_id);
++        } else {
++            for (const auto& entry : sd.runtime_lora_models) {
++                if (entry.model != nullptr && entry.matches(spec)) {
++                    applied += sd_dart_lora_tensors_applied(*entry.model);
++                }
++            }
++        }
++        if (applied == 0) {
++            LOG_ERROR("required LoRA applied no tensor to the model: %s", spec.path.c_str());
++            return false;
++        }
++    }
++    return true;
++}
++
+ bool StableDiffusionGGML::apply_loras(const sd_lora_t* loras, uint32_t lora_count) {
+     generation_progress.report("preparing", "loras");
++    const bool loras_required = sd_dart_required_loras_active();
+     std::vector<ModelManager::LoraSpec> all_loras;
+     all_loras.reserve(lora_count);
+     for (uint32_t i = 0; i < lora_count; i++) {
+@@ -1890,6 +1925,7 @@
+         lora_spec.path          = lora_id;
+         lora_spec.multiplier    = loras[i].multiplier;
+         lora_spec.is_high_noise = loras[i].is_high_noise;
++        lora_spec.required      = loras_required;
+         all_loras.push_back(std::move(lora_spec));
+         if (loras[i].is_high_noise) {
+             lora_id = "|high_noise|" + lora_id;
+@@ -1923,8 +1959,16 @@
+                                   });
+                               }),
+                               runtime_lora_models.end());
+-    const bool success = apply_lora_immediately ? apply_loras_immediately(all_loras)
+-                                                : apply_loras_at_runtime(all_loras);
++    bool success = apply_lora_immediately ? apply_loras_immediately(all_loras)
++                                          : apply_loras_at_runtime(all_loras);
++    // At runtime a LoRA is loaded per component, and one with no tensor for
++    // any component is skipped even when required.
++    for (uint32_t i = 0; success && loras_required && !apply_lora_immediately && i < lora_count; i++) {
++        if (!runtime_lora_has_tensors(*this, all_loras[i])) {
++            LOG_ERROR("required LoRA has no tensor for any model component: %s", all_loras[i].path.c_str());
++            success = false;
++        }
++    }
+     if (!success) {
+         conditioning_cache_->clear();
+         clear_lora_adapters();
+--- a/src/stable-diffusion.cpp
++++ b/src/stable-diffusion.cpp
+@@ -15,6 +15,9 @@
+ // Implemented by the owner wrapper; policy state outlives C exit teardown.
+ bool sd_dart_intrinsic_tiny_required(const void* engine);
+ void sd_dart_set_intrinsic_tiny_required(const void* engine, bool required);
++// patches/lora_required_v1.patch
++bool sd_dart_required_loras_active();
++bool sd_dart_required_loras_applied(const StableDiffusionGGML& sd, uint32_t lora_count);
+ 
+ #define NONE_STR "NONE"
+ 
+@@ -874,6 +877,10 @@
+             free_sd_images(images, count);
+             return false;
+         }
++        if (sd_dart_required_loras_active() && !sd_dart_required_loras_applied(*sd_ctx->sd, params->lora_count)) {
++            free_sd_images(images, count);
++            return false;
++        }
+     } catch (const std::exception& e) {
+         LOG_ERROR("image generation failed: %s", e.what());
+         free_sd_images(images, count);

@@ -494,10 +494,52 @@ sd_image_t* take_images(sd_image_generation_result_t* result, int* count) {
 
 }  // namespace
 
+namespace {
+
+// Set for the duration of one sd_dart_generate_image_required_loras_v1() call
+// on its thread; upstream reads it through sd_dart_required_loras_active().
+thread_local bool required_loras = false;
+
+struct RequiredLorasScope {
+    explicit RequiredLorasScope(bool required) { required_loras = required; }
+    ~RequiredLorasScope() { required_loras = false; }
+    RequiredLorasScope(const RequiredLorasScope&)            = delete;
+    RequiredLorasScope& operator=(const RequiredLorasScope&) = delete;
+};
+
+bool guarded_generate(sd_ctx_t* sd_ctx,
+                      const sd_img_gen_params_t* sd_img_gen_params,
+                      sd_image_t** images_out,
+                      int* num_images_out,
+                      bool loras_required);
+
+}  // namespace
+
+bool sd_dart_required_loras_active() {
+    return required_loras;
+}
+
 bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
                             const sd_img_gen_params_t* sd_img_gen_params,
                             sd_image_t** images_out,
                             int* num_images_out) {
+    return guarded_generate(sd_ctx, sd_img_gen_params, images_out, num_images_out, false);
+}
+
+bool sd_dart_generate_image_required_loras_v1(sd_ctx_t* sd_ctx,
+                                              const sd_img_gen_params_t* sd_img_gen_params,
+                                              sd_image_t** images_out,
+                                              int* num_images_out) {
+    return guarded_generate(sd_ctx, sd_img_gen_params, images_out, num_images_out, true);
+}
+
+namespace {
+
+bool guarded_generate(sd_ctx_t* sd_ctx,
+                      const sd_img_gen_params_t* sd_img_gen_params,
+                      sd_image_t** images_out,
+                      int* num_images_out,
+                      bool loras_required) {
     Call call(kWorkCall);
     sd_dart_log_enable();
     sd_dart_graph_split_install();
@@ -519,7 +561,11 @@ bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
     }
     const uint64_t before = sd_dart_log_backend_failures();
     sd_image_generation_result_t* result = nullptr;
-    bool ok = generate_image(sd_ctx, sd_img_gen_params, &result);
+    bool ok = false;
+    {
+        RequiredLorasScope scope(loras_required);
+        ok = generate_image(sd_ctx, sd_img_gen_params, &result);
+    }
     const bool backend_failed = sd_dart_log_backend_failures() != before;
     if (backend_failed) {
         {
@@ -538,6 +584,8 @@ bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
     if (num_images_out != nullptr) *num_images_out = count;
     return *images_out != nullptr;
 }
+
+}  // namespace
 
 void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     Registry& registry = state();

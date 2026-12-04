@@ -117,6 +117,7 @@ sd_native_carry_patch(fp8_metal_f16_load.patch src/model_manager.cpp src/core/ba
 sd_native_carry_patch(lora_immediate_fallback.patch src/pipeline/diffusion_engine.cpp)
 sd_native_carry_patch(intrinsic_tiny_decoder_policy.patch src/stable-diffusion.cpp src/pipeline/diffusion_engine.cpp)
 sd_native_carry_patch(loader_scratch_vm_allocate.patch src/model_loader.cpp)
+sd_native_carry_patch(lora_required_v1.patch src/model_manager.cpp src/pipeline/diffusion_engine.cpp src/stable-diffusion.cpp)
 execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${SD_NATIVE_UPSTREAM_DIR}/ggml" rev-parse HEAD
     OUTPUT_VARIABLE ggml_commit OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE ggml_revision_result)
 if(NOT ggml_revision_result EQUAL 0)

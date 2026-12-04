@@ -75,6 +75,7 @@ class ApiSymbolsTest(unittest.TestCase):
                 "sd_dart_exit_tracked_count",
                 "sd_dart_exit_untrack",
                 "sd_dart_generate_image",
+                "sd_dart_generate_image_required_loras_v1",
                 "sd_dart_gpu_device_count",
                 "sd_dart_gpu_device_memory",
                 "sd_dart_graph_split_cuts",

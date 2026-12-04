@@ -256,6 +256,22 @@ SD_API bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
                                    sd_image_t** images_out,
                                    int* num_images_out);
 
+// Version 1 of the required-LoRA contract. Like sd_dart_generate_image(), but
+// every LoRA in `sd_img_gen_params->loras` must take part: the call fails, with
+// no images, when one cannot be registered or loaded, has no tensor for any
+// model component, or applied no tensor to the model by the end of the
+// generation (its tensors match no model tensor, or only incompatible ones).
+// stable-diffusion.cpp only warns in those cases and generates without the
+// LoRA. sd_dart_last_error() names the LoRA's path. A LoRA that applied some
+// of its tensors passes; upstream's log reports the rest. Without LoRAs it is
+// sd_dart_generate_image(). A context can switch between the two calls with
+// the same LoRAs without applying them again. Old runtimes without this
+// export cannot enforce the contract.
+SD_API bool sd_dart_generate_image_required_loras_v1(sd_ctx_t* sd_ctx,
+                                                     const sd_img_gen_params_t* sd_img_gen_params,
+                                                     sd_image_t** images_out,
+                                                     int* num_images_out);
+
 // sd_cancel_generation() for a tracked context, callable from any thread while
 // another one generates. Does nothing when `sd_ctx` is not tracked: one that
 // sd_dart_exit_free() or teardown already freed, or one from new_sd_ctx().
