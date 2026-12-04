@@ -796,10 +796,13 @@ The verdict follows what upstream applies in each mode. Immediately, a LoRA
 is merged into each weight as its component loads; at runtime it is used in
 the conditioner and diffusion graphs and the full VAE, never the TAESD. So a
 TAESD-only LoRA passes immediately and is refused at runtime.
-A LoRA that cannot be read, or at runtime has no tensor for any component,
-fails before sampling. A LoRA that matches nothing fails only after the
-generation: its progress reports are recorded by then, so go by the return
-value. Replacing a LoRA file in place is checked again on the next call.
+A LoRA that cannot be registered (missing, or tensors past the end of the
+file) fails before sampling in both modes, and so does one that at runtime
+fails to load or has no tensor for any component. Applied immediately, a LoRA
+is loaded as each component loads, so one that fails to load, has no tensors
+or matches nothing fails only after the generation: its progress reports are
+recorded by then, so go by the return value. A LoRA file or model file
+replaced in place is checked again on the next call.
 
 A context can switch between this export and `sd_dart_generate_image()` with
 the same LoRAs without applying them again. The versioned export is the

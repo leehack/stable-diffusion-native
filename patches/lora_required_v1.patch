@@ -8,32 +8,17 @@
  #include <mutex>
  #include <tuple>
  #include <unordered_set>
-@@ -36,6 +37,15 @@
-     return true;
- }
- 
-+// A set that differs only in which LoRAs are required applies the same weights.
-+static bool lora_specs_equal_except_required(const std::vector<ModelManager::LoraSpec>& lhs,
-+                                             std::vector<ModelManager::LoraSpec> rhs) {
-+    for (size_t i = 0; i < lhs.size() && i < rhs.size(); ++i) {
-+        rhs[i].required = lhs[i].required;
-+    }
-+    return lora_specs_equal(lhs, rhs);
-+}
-+
- static std::string lora_id(const ModelManager::LoraSpec& lora) {
-     return lora.is_high_noise ? "|high_noise|" + lora.path : lora.path;
- }
-@@ -102,9 +112,67 @@
+@@ -102,9 +103,68 @@
      return supported;
  }
  
 +// sd_dart_generate_image_required_loras_v1() (patches/lora_required_v1.patch):
 +// how many tensors each LoRA applied immediately in the manager's current LoRA
 +// epoch. A weight merged in an earlier generation stays merged until the epoch
-+// changes, so the count is kept across generations of one epoch. Every change
-+// of a model or LoRA file or of the LoRA set starts a new epoch, and the weights
-+// are merged again, which starts the count over.
++// changes, so the count is kept across generations of one epoch. A changed LoRA
++// set or LoRA file starts a new epoch upstream; a model file replaced in place
++// does too, through this patch's check in ModelManager::set_loader(). The
++// weights are then merged again, which starts the count over.
 +namespace {
 +struct LoraApplied {
 +    uint64_t epoch = 0;
@@ -92,7 +77,7 @@
  }
  
  void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensors) {
-@@ -118,8 +186,10 @@
+@@ -118,8 +178,10 @@
      for (auto spec : loras) {
          const std::string prefix = spec.is_high_noise ? "lora.model.high_noise_" : "lora.";
          if (!candidate.add_file(spec.path, prefix, &spec.file_id, false, ModelLoader::FileScope::Isolated)) {
@@ -104,20 +89,7 @@
              LOG_WARN("cannot register LoRA source '%s'", spec.path.c_str());
              continue;
          }
-@@ -149,6 +219,12 @@
-     }
-     if (lora_version_ == version && lora_specs_equal(loras_, loras))
-         return true;
-+    // Keep the merged weights and their applied counts: the conditioning cache
-+    // can hold a text encoder output computed with them.
-+    if (lora_version_ == version && lora_specs_equal_except_required(loras_, loras)) {
-+        loras_ = std::move(loras);
-+        return true;
-+    }
-     if (!runtime_owners_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) {
-             return state->pin_count != 0;
-         })) {
-@@ -158,6 +234,7 @@
+@@ -158,6 +220,7 @@
      loras_        = std::move(loras);
      lora_version_ = version;
      current_lora_epoch_++;
@@ -125,15 +97,7 @@
      reset_lora_applied_params();
      return true;
  }
-@@ -754,6 +831,7 @@
-             if (!lora->init_params(n_threads_, lora_tensor_filter)) {
-                 LOG_WARN("load lora tensors from %s failed", lora_spec.path.c_str());
-                 if (lora_spec.required) {
-+                    LOG_ERROR("required lora load failed: %s", lora_spec.path.c_str());
-                     return false;
-                 }
-                 continue;
-@@ -768,6 +846,15 @@
+@@ -768,6 +831,15 @@
              lora->multiplier = lora_spec.multiplier;
              if (!lora->apply(group.model_tensors, all_tensor_names, lora_version_, n_threads_, false))
                  return false;
@@ -149,9 +113,31 @@
              lora->release_loaded_tensors();
          }
  
+--- a/src/model_manager_files.cpp
++++ b/src/model_manager_files.cpp
+@@ -97,6 +97,19 @@
+     for (const auto& spec : loras_) {
+         lora_changed |= loader.file_revision(spec.file_id) != spec.file_revision;
+     }
++    // sd_dart_generate_image_required_loras_v1() (patches/lora_required_v1.patch)
++    // counts each LoRA's tensors per LoRA epoch. A model file replaced in place
++    // can match a LoRA differently, so it starts a new epoch too: the weights
++    // are merged again and counted again.
++    if (!loras_.empty()) {
++        for (const auto& entry : model_loader_.file_versions()) {
++            const ModelLoader::FileId id = entry.first;
++            const uint64_t revision      = loader.file_revision(id);
++            if (lora_sources_.count(id) == 0 && revision != 0 && revision != entry.second) {
++                lora_changed = true;
++            }
++        }
++    }
+     std::unordered_set<TensorState*> changed;
+     for (const auto& state : tensor_states_) {
+         const auto sources = find_tensor_sources(*state, sources_for(*state));
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
-@@ -1880,8 +1880,43 @@
+@@ -1880,8 +1880,47 @@
      }
  }
  
@@ -169,7 +155,11 @@
 +}
 +
 +bool sd_dart_required_loras_applied(const StableDiffusionGGML& sd, uint32_t lora_count) {
-+    for (uint32_t i = 0; i < lora_count && i < sd.conditioning_loras_.size(); i++) {
++    if (sd.conditioning_loras_.size() < lora_count) {
++        LOG_ERROR("required LoRAs: %zu of %u resolved", sd.conditioning_loras_.size(), lora_count);
++        return false;
++    }
++    for (uint32_t i = 0; i < lora_count; i++) {
 +        const auto& spec = sd.conditioning_loras_[i];
 +        size_t applied   = 0;
 +        if (sd.apply_lora_immediately) {
@@ -195,7 +185,7 @@
      std::vector<ModelManager::LoraSpec> all_loras;
      all_loras.reserve(lora_count);
      for (uint32_t i = 0; i < lora_count; i++) {
-@@ -1890,6 +1925,7 @@
+@@ -1890,6 +1929,7 @@
          lora_spec.path          = lora_id;
          lora_spec.multiplier    = loras[i].multiplier;
          lora_spec.is_high_noise = loras[i].is_high_noise;
@@ -203,7 +193,21 @@
          all_loras.push_back(std::move(lora_spec));
          if (loras[i].is_high_noise) {
              lora_id = "|high_noise|" + lora_id;
-@@ -1923,8 +1959,16 @@
+@@ -1908,6 +1948,13 @@
+         conditioning_cache_->clear();
+         return false;
+     }
++    // Applied immediately, a LoRA loads in the middle of a component's compute,
++    // where a required one that fails to load aborts the process
++    // (GGML_ASSERT in the conditioner). There the caller's LoRAs are required
++    // only to register; one that loads no tensor fails after the generation.
++    for (uint32_t i = 0; loras_required && apply_lora_immediately && i < lora_count && i < all_loras.size(); i++) {
++        all_loras[i].required = false;
++    }
+     if (!std::equal(all_loras.begin(), all_loras.end(),
+                     conditioning_loras_.begin(), conditioning_loras_.end(),
+                     [](const ModelManager::LoraSpec& a, const ModelManager::LoraSpec& b) {
+@@ -1923,8 +1970,16 @@
                                    });
                                }),
                                runtime_lora_models.end());

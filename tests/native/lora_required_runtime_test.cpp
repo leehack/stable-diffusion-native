@@ -7,7 +7,8 @@
 // is a LoRA apply mode name: auto, immediately or at_runtime. <calls> holds
 // one letter per step, all on one context: `p` generates with
 // sd_dart_generate_image(), `r` with the required-LoRA export, and `x` replaces
-// the first <lora> with the file named by SD_LORA_REPLACEMENT. Generation n writes its RGB bytes to
+// the first <lora> with the file named by SD_LORA_REPLACEMENT, `m` the model
+// with the file named by SD_MODEL_REPLACEMENT. Generation n writes its RGB bytes to
 // <out>.<n> and prints `call <n> ok` or `call <n> failed: <sd_dart_last_error()>`,
 // its messages joined by '|'.
 // Each <lora> is a path, applied with multiplier 1. Exits 0 when every call
@@ -33,6 +34,14 @@ void print_log() {
          (sequence = sd_dart_log_read(sequence, text.data(), text.size(), nullptr, nullptr)) != 0;) {
         std::printf("%s", text.data());
     }
+}
+
+bool replace_file(const char* variable, const char* path) {
+    const char* replacement = std::getenv(variable);
+    std::ifstream in(replacement != nullptr ? replacement : "", std::ios::binary);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << in.rdbuf();
+    return in && out;
 }
 
 bool write_image(const sd_image_t& image, const std::string& path) {
@@ -93,13 +102,11 @@ int main(int argc, char** argv) {
     int status = 0;
     const std::string calls = argv[4];
     for (size_t n = 0; n < calls.size(); ++n) {
-        if (calls[n] == 'x') {
-            const char* replacement = std::getenv("SD_LORA_REPLACEMENT");
-            std::ifstream in(replacement != nullptr ? replacement : "", std::ios::binary);
-            std::ofstream out(argv[6], std::ios::binary | std::ios::trunc);
-            out << in.rdbuf();
-            if (!in || !out) {
-                std::fprintf(stderr, "cannot replace %s\n", argv[6]);
+        if (calls[n] == 'x' || calls[n] == 'm') {
+            const bool model = calls[n] == 'm';
+            const char* path = model ? argv[1] : argv[6];
+            if (!replace_file(model ? "SD_MODEL_REPLACEMENT" : "SD_LORA_REPLACEMENT", path)) {
+                std::fprintf(stderr, "cannot replace %s\n", path);
                 status = 2;
                 break;
             }

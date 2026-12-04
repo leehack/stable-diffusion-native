@@ -263,9 +263,12 @@ SD_API bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
 // model weight (its tensors match no model tensor, or only incompatible
 // shapes). stable-diffusion.cpp only warns in those cases and generates
 // without the LoRA. sd_dart_last_error() names the LoRA's path. A LoRA that
-// applied some of its tensors passes, also at multiplier 0. A LoRA without
-// tensors fails before sampling; one that matches nothing can only fail after
-// the generation, whose progress reports are then already recorded. Without
+// applied some of its tensors passes, also at multiplier 0. A LoRA that cannot
+// be registered fails before sampling, and so does one that at runtime fails
+// to load or has no tensors. Applied immediately, one that fails to load, has
+// no tensors or matches nothing fails after the generation, whose progress
+// reports are then already recorded. A LoRA or model file replaced in place
+// is checked again on the next call. Without
 // LoRAs it is sd_dart_generate_image(). A context can switch between the two
 // calls with the same LoRAs without applying them again. Old runtimes without
 // this export cannot enforce the contract.

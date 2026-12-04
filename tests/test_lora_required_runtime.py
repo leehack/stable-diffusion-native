@@ -18,10 +18,12 @@ downloaded.
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import subprocess
 import sys
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -65,7 +67,14 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         subprocess.run([str(binaries[fixtures.MODEL_WRITER]), "make-model", str(source_model)],
                        check=True, timeout=600, capture_output=True)
         cls.model = work / "f16.safetensors"
-        fixtures.write_weight_copies(source_model, {"F16": cls.model})
+        # The same model with F32 weights, and one of the same version twice
+        # as wide, whose shapes no LoRA below fits: models to replace it with.
+        cls.models = {"f32": work / "f32.safetensors", "wide": work / "wide.safetensors"}
+        fixtures.write_weight_copies(source_model, {"F16": cls.model, "F32": cls.models["f32"]})
+        wide_source = work / "wide-source.safetensors"
+        subprocess.run([str(binaries[fixtures.MODEL_WRITER]), "make-model", str(wide_source), "64"],
+                       check=True, timeout=600, capture_output=True)
+        fixtures.write_weight_copies(wide_source, {"F16": cls.models["wide"]})
         header, _ = fixtures.read_safetensors(cls.model)
         linear_shape = header[f"{fixtures.LINEAR_TARGET}.weight"]["shape"]
         te_shape = header[f"{fixtures.TE_TARGET}.weight"]["shape"]
@@ -83,6 +92,12 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         fixtures.write_safetensors(cls.loras["no-tensors"], {"notes": {"dtype": "F32", "shape": [4]}},
                                    {"notes": fixtures.encode([0.0], "F32", 4)})
         cls.loras["missing"] = work / "missing.safetensors"
+        # Registers, then fails to load: its alpha metadata is not a number.
+        header, data = fixtures.read_safetensors(cls.loras["linear"])
+        text = json.dumps({"__metadata__": {"alpha": "not-a-number"}, **header}, separators=(",", ":")).encode()
+        text += b" " * (-len(text) % 8)
+        cls.loras["bad-alpha"] = work / "lora-bad-alpha.safetensors"
+        cls.loras["bad-alpha"].write_bytes(struct.pack("<Q", len(text)) + text + data)
         # A valid header whose tensor data ends early.
         cls.loras["truncated"] = work / "lora-truncated.safetensors"
         data = cls.loras["linear"].read_bytes()
@@ -99,17 +114,20 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                 self.fail(self.skip_reason)
             self.skipTest(self.skip_reason)
 
-    def run_calls(self, mode: str, calls: str, *loras: str,
-                  replacement: str | None = None) -> tuple[list[str], list[bytes], str]:
+    def run_calls(self, mode: str, calls: str, *loras: str, replacement: str | None = None,
+                  model: Path | None = None,
+                  model_replacement: str | None = None) -> tuple[list[str], list[bytes], str]:
         """Runs `calls` on one context; returns each call's line and image, and the log."""
         output = Path(self.directory.name) / "image"
         for n in range(len(calls)):
             Path(f"{output}.{n}").unlink(missing_ok=True)
-        command = [str(self.probe), str(self.model), "CPU", mode, calls, str(output),
+        command = [str(self.probe), str(model or self.model), "CPU", mode, calls, str(output),
                    *(str(self.loras[name]) for name in loras)]
         env = dict(os.environ)
         if replacement is not None:
             env["SD_LORA_REPLACEMENT"] = str(self.loras[replacement])
+        if model_replacement is not None:
+            env["SD_MODEL_REPLACEMENT"] = str(self.models[model_replacement])
         result = subprocess.run(command, capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(0, result.returncode, f"{command}:\n{result.stderr[-4000:]}\n{result.stdout[-4000:]}")
         lines = [line for line in result.stdout.splitlines() if line.startswith("call ")]
@@ -153,7 +171,7 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
 
     def test_a_lora_that_changes_nothing_fails_only_when_required(self) -> None:
         for mode in MODES:
-            for lora in ("missing", "truncated", "no-tensors", "unmatched", "incompatible"):
+            for lora in ("missing", "truncated", "bad-alpha", "no-tensors", "unmatched", "incompatible"):
                 with self.subTest(mode=mode, lora=lora):
                     what = f"{lora} LoRA {mode}"
                     (plain, required), _, log = self.run_calls(mode, "pr", lora)
@@ -161,10 +179,11 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                     self.assert_refused(required, 1, lora, what, log)
 
     def test_a_lora_without_tensors_is_refused_before_sampling(self) -> None:
-        # Applied immediately, a LoRA's tensors are matched to the weights as
-        # each component loads, so one that matches none fails at the end.
+        # Applied immediately, a LoRA is loaded and matched to the weights as
+        # each component loads, so one that loads or matches nothing fails at
+        # the end.
         cases = [(mode, lora) for mode in MODES for lora in ("missing", "truncated")]
-        cases.append(("at_runtime", "no-tensors"))
+        cases += [("at_runtime", "bad-alpha"), ("at_runtime", "no-tensors")]
         for mode, lora in cases:
             with self.subTest(mode=mode, lora=lora):
                 (line,), _, log = self.run_calls(mode, "r", lora)
@@ -198,6 +217,34 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                 (first, _, second), _, log = self.run_calls(mode, "rxr", "replaced", replacement="unmatched")
                 self.assert_ok(first, 0, mode, log)
                 self.assert_refused(second, 2, "replaced", mode, log)
+
+    def test_a_model_replaced_in_place_is_checked_again(self) -> None:
+        # The wide model has the LoRA's target layer at another shape: upstream
+        # skips the LoRA, as it would on any model it does not fit.
+        for mode in MODES:
+            for replacement, refused in (("f32", False), ("wide", True)):
+                with self.subTest(mode=mode, replacement=replacement):
+                    model = Path(self.directory.name) / f"model-{mode}-{replacement}.safetensors"
+                    model.write_bytes(self.model.read_bytes())
+                    (first, _, second, plain), _, log = self.run_calls(
+                        mode, "rmrp", "linear", model=model, model_replacement=replacement)
+                    what = f"{mode} model replaced by {replacement}"
+                    self.assert_ok(first, 0, what, log)
+                    if refused:
+                        self.assert_refused(second, 2, "linear", what, log)
+                    else:
+                        self.assert_ok(second, 2, what, log)
+                    self.assert_ok(plain, 3, f"{what} (plain)", log)
+
+    def test_a_lora_that_fails_to_load_is_refused_alone(self) -> None:
+        # A required LoRA that fails to load in the middle of a component's
+        # compute once aborted the process; a first call alone reaches it.
+        for mode in MODES:
+            for lora in ("bad-alpha", "no-tensors"):
+                with self.subTest(mode=mode, lora=lora):
+                    (refused, plain), _, log = self.run_calls(mode, "rp", lora)
+                    self.assert_refused(refused, 0, lora, f"{lora} LoRA {mode}", log)
+                    self.assert_ok(plain, 1, f"{lora} LoRA {mode}", log)
 
     def test_a_failed_generation_leaves_the_context_usable(self) -> None:
         for mode in MODES:
