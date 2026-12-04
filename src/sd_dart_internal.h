@@ -9,6 +9,11 @@ bool sd_dart_intrinsic_tiny_required(const void* engine);
 void sd_dart_set_intrinsic_tiny_required(const void* engine, bool required);
 sd_ctx_t* sd_dart_new_sd_ctx_intrinsic_tiny_impl(const sd_ctx_params_t* params);
 
+// True on the thread of a sd_dart_generate_image_required_loras_v1() call
+// while upstream's generate_image() runs. The carried
+// patches/lora_required_v1.patch reads it.
+bool sd_dart_required_loras_active();
+
 // Registers the graph splitter with upstream when its threshold is nonzero.
 void sd_dart_graph_split_install();
 
