@@ -80,7 +80,7 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         te_shape = header[f"{fixtures.TE_TARGET}.weight"]["shape"]
         tae_shape = header[f"{fixtures.TAE_TARGET}.weight"]["shape"]
         cls.loras = {name: work / f"lora-{name}.safetensors" for name in
-                     ("linear", "te", "tae", "unmatched", "incompatible", "no-tensors")}
+                     ("linear", "te", "tae", "unmatched", "incompatible", "no-tensors", "empty")}
         fixtures.write_lora(cls.loras["linear"], fixtures.LINEAR_TARGET, linear_shape, "F16")
         fixtures.write_lora(cls.loras["te"], fixtures.TE_TARGET, te_shape, "F16")
         fixtures.write_lora(cls.loras["tae"], fixtures.TAE_TARGET, tae_shape, "F16")
@@ -91,6 +91,7 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                             [linear_shape[0] + 1, *linear_shape[1:]], "F16")
         fixtures.write_safetensors(cls.loras["no-tensors"], {"notes": {"dtype": "F32", "shape": [4]}},
                                    {"notes": fixtures.encode([0.0], "F32", 4)})
+        fixtures.write_safetensors(cls.loras["empty"], {}, {})
         cls.loras["missing"] = work / "missing.safetensors"
         # Registers, then fails to load: its alpha metadata is not a number.
         header, data = fixtures.read_safetensors(cls.loras["linear"])
@@ -217,6 +218,19 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                 (first, _, second), _, log = self.run_calls(mode, "rxr", "replaced", replacement="unmatched")
                 self.assert_ok(first, 0, mode, log)
                 self.assert_refused(second, 2, "replaced", mode, log)
+
+    def test_a_lora_replaced_in_place_must_load_tensors(self) -> None:
+        for mode in MODES:
+            for replacement in ("bad-alpha", "empty"):
+                with self.subTest(mode=mode, replacement=replacement):
+                    path = Path(self.directory.name) / f"replaced-{mode}-{replacement}.safetensors"
+                    path.write_bytes(self.loras["linear"].read_bytes())
+                    self.loras["replaced"] = path
+                    (first, _, second), _, log = self.run_calls(mode, "rxr", "replaced", replacement=replacement)
+                    what = f"{mode} LoRA replaced by {replacement}"
+                    self.assert_mode(mode, log)
+                    self.assert_ok(first, 0, what, log)
+                    self.assert_refused(second, 2, "replaced", what, log)
 
     def test_a_model_replaced_in_place_is_checked_again(self) -> None:
         # The wide model has the LoRA's target layer at another shape: upstream
