@@ -110,7 +110,7 @@
 +                    entry = {current_lora_epoch_, 0};
 +                }
 +            }
-
+ 
              std::string id     = lora_id(lora_spec);
              const auto* target = group.states.front();
 @@ -768,6 +840,12 @@
