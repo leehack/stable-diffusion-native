@@ -788,17 +788,26 @@ the LoRAs it asked for. stable-diffusion.cpp warns and generates without a
 LoRA that cannot be registered or loaded, has no tensor for any model
 component, or changes no weight because its tensors match no model tensor or
 only incompatible shapes. This export fails the generation instead, with no
-images, and `sd_dart_last_error()` names the LoRA's path. A LoRA that changes
-some weights passes; the log reports the tensors it left unused. Both apply
-modes are covered: `at_runtime` refuses a LoRA without tensors before
-sampling, a LoRA that matches nothing is known only once the model has run.
+images, and `sd_dart_last_error()` names the LoRA's path. "Applied" means a
+LoRA tensor met a compatible model weight: a LoRA that applied some of its
+tensors passes, and so does one at multiplier 0.
+
+The verdict follows what upstream applies in each mode. Immediately, a LoRA
+is merged into each weight as its component loads; at runtime it is used in
+the conditioner and diffusion graphs and the full VAE, never the TAESD. So a
+TAESD-only LoRA passes immediately and is refused at runtime.
+A LoRA that cannot be read, or at runtime has no tensor for any component,
+fails before sampling. A LoRA that matches nothing fails only after the
+generation: its progress reports are recorded by then, so go by the return
+value. Replacing a LoRA file in place is checked again on the next call.
+
 A context can switch between this export and `sd_dart_generate_image()` with
 the same LoRAs without applying them again. The versioned export is the
 capability probe; this is the owner prerequisite for
 [llamadart #1223](https://github.com/leehack/llamadart/issues/1223). Run
 `SD_LORA_REQUIRED_TARGET=<target> python3 -m unittest discover -s tests
 -p test_lora_required_runtime.py`; it builds its model and LoRAs, nothing is
-downloaded.
+downloaded. CI runs it on the smoke targets.
 
 The full-VAE iPhone decode is addressed by the graph split ("Graph
 splitting"), which the same issue qualifies on a physical iPhone.

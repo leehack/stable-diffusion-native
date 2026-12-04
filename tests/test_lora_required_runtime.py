@@ -69,10 +69,12 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         header, _ = fixtures.read_safetensors(cls.model)
         linear_shape = header[f"{fixtures.LINEAR_TARGET}.weight"]["shape"]
         te_shape = header[f"{fixtures.TE_TARGET}.weight"]["shape"]
+        tae_shape = header[f"{fixtures.TAE_TARGET}.weight"]["shape"]
         cls.loras = {name: work / f"lora-{name}.safetensors" for name in
-                     ("linear", "te", "unmatched", "incompatible", "no-tensors")}
+                     ("linear", "te", "tae", "unmatched", "incompatible", "no-tensors")}
         fixtures.write_lora(cls.loras["linear"], fixtures.LINEAR_TARGET, linear_shape, "F16")
         fixtures.write_lora(cls.loras["te"], fixtures.TE_TARGET, te_shape, "F16")
+        fixtures.write_lora(cls.loras["tae"], fixtures.TAE_TARGET, tae_shape, "F16")
         # Named like a diffusion model weight that the model does not have.
         fixtures.write_lora(cls.loras["unmatched"], "model.diffusion_model.no_such_layer", linear_shape, "F16")
         # One output feature more than the weight it names.
@@ -97,20 +99,30 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                 self.fail(self.skip_reason)
             self.skipTest(self.skip_reason)
 
-    def run_calls(self, mode: str, calls: str, *loras: str) -> tuple[list[str], list[bytes], str]:
+    def run_calls(self, mode: str, calls: str, *loras: str,
+                  replacement: str | None = None) -> tuple[list[str], list[bytes], str]:
         """Runs `calls` on one context; returns each call's line and image, and the log."""
         output = Path(self.directory.name) / "image"
         for n in range(len(calls)):
             Path(f"{output}.{n}").unlink(missing_ok=True)
         command = [str(self.probe), str(self.model), "CPU", mode, calls, str(output),
                    *(str(self.loras[name]) for name in loras)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=600)
+        env = dict(os.environ)
+        if replacement is not None:
+            env["SD_LORA_REPLACEMENT"] = str(self.loras[replacement])
+        result = subprocess.run(command, capture_output=True, text=True, timeout=600, env=env)
         self.assertEqual(0, result.returncode, f"{command}:\n{result.stderr[-4000:]}\n{result.stdout[-4000:]}")
         lines = [line for line in result.stdout.splitlines() if line.startswith("call ")]
         self.assertEqual(len(calls), len(lines), result.stdout[-4000:])
         images = [Path(f"{output}.{n}").read_bytes() if Path(f"{output}.{n}").is_file() else b""
                   for n in range(len(calls))]
         return lines, images, result.stdout
+
+    def assert_mode(self, mode: str, log: str) -> None:
+        """A fallback would turn an `immediately` case into a second `at_runtime` one."""
+        applied = f"apply lora {'immediately' if mode == 'immediately' else 'at runtime'}"
+        self.assertIn(applied, log, mode)
+        self.assertNotIn(fixtures.FALLBACK_WARNING, log, mode)
 
     def assert_ok(self, line: str, n: int, what: str, log: str) -> None:
         self.assertEqual(f"call {n} ok", line, f"{what}:\n{log[-4000:]}")
@@ -127,7 +139,17 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                     (plain, required), images, log = self.run_calls(mode, "pr", lora)
                     self.assert_ok(plain, 0, what, log)
                     self.assert_ok(required, 1, what, log)
+                    self.assert_mode(mode, log)
                     fixtures.RuntimeTestCase.assert_matches(self, images[0], images[1], what)
+
+    def test_a_tae_lora_counts_where_upstream_applies_it(self) -> None:
+        # Upstream merges a TAESD LoRA into the weights immediately, and applies
+        # none to the TAESD at runtime.
+        (immediately,), _, log = self.run_calls("immediately", "r", "tae")
+        self.assert_ok(immediately, 0, "tae LoRA immediately", log)
+        self.assert_mode("immediately", log)
+        (at_runtime,), _, log = self.run_calls("at_runtime", "r", "tae")
+        self.assert_refused(at_runtime, 0, "tae", "tae LoRA at_runtime", log)
 
     def test_a_lora_that_changes_nothing_fails_only_when_required(self) -> None:
         for mode in MODES:
@@ -163,8 +185,19 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                 lines, images, log = self.run_calls(mode, "rrpr", "linear")
                 for n, line in enumerate(lines):
                     self.assert_ok(line, n, f"{mode} call {n}", log)
+                self.assert_mode(mode, log)
                 for n in range(1, len(images)):
                     fixtures.RuntimeTestCase.assert_matches(self, images[0], images[n], f"{mode} call {n}")
+
+    def test_a_lora_file_replaced_in_place_is_checked_again(self) -> None:
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                path = Path(self.directory.name) / f"replaced-{mode}.safetensors"
+                path.write_bytes(self.loras["linear"].read_bytes())
+                self.loras["replaced"] = path
+                (first, _, second), _, log = self.run_calls(mode, "rxr", "replaced", replacement="unmatched")
+                self.assert_ok(first, 0, mode, log)
+                self.assert_refused(second, 2, "replaced", mode, log)
 
     def test_a_failed_generation_leaves_the_context_usable(self) -> None:
         for mode in MODES:

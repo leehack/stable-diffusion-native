@@ -24,19 +24,30 @@
  static std::string lora_id(const ModelManager::LoraSpec& lora) {
      return lora.is_high_noise ? "|high_noise|" + lora.path : lora.path;
  }
-@@ -102,9 +112,55 @@
+@@ -102,9 +112,67 @@
      return supported;
  }
  
 +// sd_dart_generate_image_required_loras_v1() (patches/lora_required_v1.patch):
-+// how many tensors each LoRA applied immediately since the manager's LoRA set
-+// last changed. A weight merged in an earlier generation stays merged, so the
-+// count is kept across generations of one set.
++// how many tensors each LoRA applied immediately in the manager's current LoRA
++// epoch. A weight merged in an earlier generation stays merged until the epoch
++// changes, so the count is kept across generations of one epoch. Every change
++// of a model or LoRA file or of the LoRA set starts a new epoch, and the weights
++// are merged again, which starts the count over.
 +namespace {
++struct LoraApplied {
++    uint64_t epoch = 0;
++    size_t count   = 0;
++};
++
 +struct LoraAppliedCounts {
 +    std::mutex mutex;
-+    std::map<std::pair<const ModelManager*, ModelLoader::FileId>, size_t> counts;
++    std::map<std::pair<std::uintptr_t, ModelLoader::FileId>, LoraApplied> counts;
 +};
++
++std::uintptr_t manager_key(const ModelManager* manager) {
++    return reinterpret_cast<std::uintptr_t>(manager);
++}
 +
 +LoraAppliedCounts& lora_applied_counts() {
 +    // Never destroyed: a generation can still run while exit() destroys statics.
@@ -47,8 +58,9 @@
 +void forget_lora_applied_counts(const ModelManager* manager) {
 +    auto& state = lora_applied_counts();
 +    std::lock_guard<std::mutex> lock(state.mutex);
-+    auto it = state.counts.lower_bound({manager, ModelLoader::FileId{}});
-+    while (it != state.counts.end() && it->first.first == manager) {
++    const std::uintptr_t key = manager_key(manager);
++    auto it                  = state.counts.lower_bound({key, ModelLoader::FileId{}});
++    while (it != state.counts.end() && it->first.first == key) {
 +        it = state.counts.erase(it);
 +    }
 +}
@@ -69,8 +81,8 @@
 +size_t sd_dart_lora_tensors_applied_immediately(const ModelManager* manager, ModelLoader::FileId file_id) {
 +    auto& state = lora_applied_counts();
 +    std::lock_guard<std::mutex> lock(state.mutex);
-+    const auto found = state.counts.find({manager, file_id});
-+    return found == state.counts.end() ? 0 : found->second;
++    const auto found = state.counts.find({manager_key(manager), file_id});
++    return found == state.counts.end() ? 0 : found->second.count;
 +}
 +
  ModelManager::~ModelManager() {
@@ -80,7 +92,7 @@
  }
  
  void ModelManager::set_common_ignore_tensors(std::set<std::string> ignore_tensors) {
-@@ -118,8 +174,10 @@
+@@ -118,8 +186,10 @@
      for (auto spec : loras) {
          const std::string prefix = spec.is_high_noise ? "lora.model.high_noise_" : "lora.";
          if (!candidate.add_file(spec.path, prefix, &spec.file_id, false, ModelLoader::FileScope::Isolated)) {
@@ -92,16 +104,20 @@
              LOG_WARN("cannot register LoRA source '%s'", spec.path.c_str());
              continue;
          }
-@@ -155,9 +213,16 @@
-         LOG_ERROR("cannot change LoRA configuration during execution");
-         return false;
+@@ -149,6 +219,12 @@
      }
+     if (lora_version_ == version && lora_specs_equal(loras_, loras))
+         return true;
 +    // Keep the merged weights and their applied counts: the conditioning cache
 +    // can hold a text encoder output computed with them.
 +    if (lora_version_ == version && lora_specs_equal_except_required(loras_, loras)) {
 +        loras_ = std::move(loras);
 +        return true;
 +    }
+     if (!runtime_owners_.empty() || std::any_of(tensor_states_.begin(), tensor_states_.end(), [](const auto& state) {
+             return state->pin_count != 0;
+         })) {
+@@ -158,6 +234,7 @@
      loras_        = std::move(loras);
      lora_version_ = version;
      current_lora_epoch_++;
@@ -109,14 +125,26 @@
      reset_lora_applied_params();
      return true;
  }
-@@ -768,6 +833,11 @@
+@@ -754,6 +831,7 @@
+             if (!lora->init_params(n_threads_, lora_tensor_filter)) {
+                 LOG_WARN("load lora tensors from %s failed", lora_spec.path.c_str());
+                 if (lora_spec.required) {
++                    LOG_ERROR("required lora load failed: %s", lora_spec.path.c_str());
+                     return false;
+                 }
+                 continue;
+@@ -768,6 +846,15 @@
              lora->multiplier = lora_spec.multiplier;
              if (!lora->apply(group.model_tensors, all_tensor_names, lora_version_, n_threads_, false))
                  return false;
 +            {
 +                auto& state = lora_applied_counts();
 +                std::lock_guard<std::mutex> lock(state.mutex);
-+                state.counts[{this, lora_spec.file_id}] += sd_dart_lora_tensors_applied(*lora);
++                LoraApplied& entry = state.counts[{manager_key(this), lora_spec.file_id}];
++                if (entry.epoch != current_lora_epoch_) {
++                    entry = {current_lora_epoch_, 0};
++                }
++                entry.count += sd_dart_lora_tensors_applied(*lora);
 +            }
              lora->release_loaded_tensors();
          }

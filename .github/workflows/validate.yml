@@ -233,6 +233,12 @@ jobs:
           SD_FP8_TARGET: ${{ matrix.target }}
           SD_REQUIRE_RUNTIME: "1"
           GGML_VK_VISIBLE_DEVICES: "0"
+      - name: Required LoRAs
+        if: runner.os != 'Windows' && matrix.smoke
+        run: python3 -m unittest discover -s tests -p test_lora_required_runtime.py -v
+        env:
+          SD_LORA_REQUIRED_TARGET: ${{ matrix.target }}
+          SD_REQUIRE_RUNTIME: "1"
       - name: Split graph evaluation
         # Metal needs a Mac: GitHub's macOS runners list no Metal device.
         if: runner.os != 'Windows' && matrix.smoke
@@ -302,6 +308,12 @@ jobs:
           SD_FP8_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"
           GGML_VK_VISIBLE_DEVICES: "0"
+      - name: Required LoRAs
+        if: matrix.first == 'macos-arm64'
+        run: python3 -m unittest discover -s tests -p test_lora_required_runtime.py -v
+        env:
+          SD_LORA_REQUIRED_TARGET: macos-arm64
+          SD_REQUIRE_RUNTIME: "1"
       - name: Split graph evaluation
         # Metal needs a Mac: GitHub's macOS runners list no Metal device.
         if: matrix.first == 'macos-arm64'

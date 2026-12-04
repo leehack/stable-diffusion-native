@@ -5,8 +5,9 @@
 //
 // The model is one that `exit_teardown_runtime_test make-model` wrote. <mode>
 // is a LoRA apply mode name: auto, immediately or at_runtime. <calls> holds
-// one letter per generation, all on one context: `p` for sd_dart_generate_image()
-// and `r` for the required-LoRA export. Generation n writes its RGB bytes to
+// one letter per step, all on one context: `p` generates with
+// sd_dart_generate_image(), `r` with the required-LoRA export, and `x` replaces
+// the first <lora> with the file named by SD_LORA_REPLACEMENT. Generation n writes its RGB bytes to
 // <out>.<n> and prints `call <n> ok` or `call <n> failed: <sd_dart_last_error()>`,
 // its messages joined by '|'.
 // Each <lora> is a path, applied with multiplier 1. Exits 0 when every call
@@ -16,7 +17,9 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -90,6 +93,19 @@ int main(int argc, char** argv) {
     int status = 0;
     const std::string calls = argv[4];
     for (size_t n = 0; n < calls.size(); ++n) {
+        if (calls[n] == 'x') {
+            const char* replacement = std::getenv("SD_LORA_REPLACEMENT");
+            std::ifstream in(replacement != nullptr ? replacement : "", std::ios::binary);
+            std::ofstream out(argv[6], std::ios::binary | std::ios::trunc);
+            out << in.rdbuf();
+            if (!in || !out) {
+                std::fprintf(stderr, "cannot replace %s\n", argv[6]);
+                status = 2;
+                break;
+            }
+            std::printf("call %zu replaced\n", n);
+            continue;
+        }
         if (calls[n] != 'p' && calls[n] != 'r') {
             std::fprintf(stderr, "unknown call %c\n", calls[n]);
             status = 2;
