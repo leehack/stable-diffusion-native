@@ -324,13 +324,13 @@ teardown, Android and Windows are unchanged. musl exit behavior remains
 unqualified.
 
 A context on a hardware GPU must be freed before C exit begins, or from an exit
-handler registered after the first load on that device. The driver registers its
-own exit handlers while it loads, and a handler registered earlier runs after
-them: a free from it calls into a driver that has already torn itself down. On
+handler registered after the first load and generation on that device. The
+driver registers its own exit handlers while it loads and builds its first
+pipelines, and a handler registered earlier runs after them: a free from it calls into a driver that has already torn itself down. On
 an NVIDIA L4 (driver 580.196.07, Vulkan) the `join-idle` scenario, which frees
 from such a handler, died with SIGSEGV in 3 of 3 runs, in
 `ggml_vk_command_pool_cleanup`, calling an address no library maps any more.
-`join-idle-late`, the same host with its handler registered after the load, and
+`join-idle-late`, the same host with its handler registered after the load and a generation, and
 every other Linux scenario exited cleanly there. `SD_REQUIRE_VULKAN_EXIT=1`
 makes the exit tests require that on a hardware GPU.
 

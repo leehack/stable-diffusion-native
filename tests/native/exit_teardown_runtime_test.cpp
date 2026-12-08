@@ -698,8 +698,8 @@ void join_worker_at_exit() {
 
 // A worker that the host joins at exit frees its context then. Where exit()
 // frees nothing, the free returns at once and the worker is not blocked.
-// `join-idle-late` registers the handler after the load, so it runs before
-// the exit handlers a GPU driver registered while loading.
+// `join-idle-late` registers the handler after the load and a generation, so it
+// runs before the exit handlers a GPU driver registered while preparing them.
 int test_join_idle(const char* model, const char* backend, bool register_after_load = false) {
     if (!register_after_load) join_worker_at_exit();
     static sd_ctx_t* context = load(model, backend);
