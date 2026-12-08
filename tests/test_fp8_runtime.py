@@ -302,6 +302,16 @@ class Fp8RuntimeTest(RuntimeTestCase):
         self.assertEqual({dtype: planned["F16"] for dtype in planned}, planned,
                          "auto-fit plans FP8 weights below the F16 size Metal loads them at")
 
+    def text_encoder_sizes(self, model: Path, device: str) -> tuple[int, float]:
+        result = subprocess.run([str(self.probe), "plan", str(model), device],
+                                capture_output=True, text=True, timeout=600)
+        self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
+        plan = re.search(r"Conditioner +params +(\d+) MiB", result.stdout)
+        allocation = re.search(r"text_encoders ([\d.]+)MB\(VRAM\)", result.stdout)
+        self.assertIsNotNone(plan, f"no auto-fit plan:\n{result.stdout}")
+        self.assertIsNotNone(allocation, f"no text encoder allocation on Metal:\n{result.stdout}")
+        return int(plan.group(1)), float(allocation.group(1))
+
     def test_auto_fit_plans_the_loaded_text_encoder_size(self) -> None:
         metal = [device for device in self.gpus() if device.startswith("MTL")]
         if not metal:
@@ -316,18 +326,29 @@ class Fp8RuntimeTest(RuntimeTestCase):
         for device in metal:
             for dtype, model in models.items():
                 with self.subTest(device=device, dtype=dtype):
-                    result = subprocess.run([str(self.probe), "plan", str(model), device],
-                                            capture_output=True, text=True, timeout=600)
-                    self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
-                    plan = re.search(r"Conditioner +params +(\d+) MiB", result.stdout)
-                    allocation = re.search(r"text_encoders ([\d.]+)MB\(", result.stdout)
-                    self.assertIsNotNone(plan, f"no auto-fit plan:\n{result.stdout}")
-                    self.assertIsNotNone(allocation, f"no text encoder allocation:\n{result.stdout}")
-                    planned = int(plan.group(1))
-                    loaded = float(allocation.group(1))
+                    planned, loaded = self.text_encoder_sizes(model, device)
                     receipt = f"text encoder planned {planned} MiB, loaded {loaded} MiB"
                     self.assertGreaterEqual(planned, loaded - 1, receipt)
                     self.assertLessEqual(planned, loaded + 2, receipt)
+                    if dtype not in FP8_TYPES:
+                        continue
+
+                    # Standalone T5 checkpoints also ship an unused copy of shared.weight.
+                    prefix = "text_encoders.t5xxl.transformer."
+                    shared = prefix + "shared.weight"
+                    duplicate = prefix + "encoder.embed_tokens.weight"
+                    header, data = read_safetensors(model)
+                    blobs = {name: data[info["data_offsets"][0]:info["data_offsets"][1]]
+                             for name, info in header.items()}
+                    header[duplicate] = dict(header[shared])
+                    blobs[duplicate] = blobs[shared]
+                    with_duplicate = work / f"duplicate-{model.name}"
+                    write_safetensors(with_duplicate, header, blobs)
+                    duplicate_plan, duplicate_loaded = self.text_encoder_sizes(with_duplicate, device)
+                    self.assertEqual(loaded, duplicate_loaded)
+                    duplicate_mib = (2 * math.prod(header[shared]["shape"]) + 64) / 1024**2
+                    self.assertIn(duplicate_plan - planned, (math.floor(duplicate_mib), math.ceil(duplicate_mib)),
+                                  f"unused T5 table increased the plan from {planned} to {duplicate_plan} MiB")
 
 
 FALLBACK_WARNING = "do not support the immediately LoRA apply mode; using at_runtime instead"
@@ -441,7 +462,8 @@ class PinnedGgmlMetalTest(unittest.TestCase):
         self.assertTrue(clip_keys, "no CLIPEmbeddings token table found in the pin")
         expected = {"." + key for key in keys.union(clip_keys)}
         patch = (REPO_ROOT / "patches" / "fp8_metal_f16_load.patch").read_text()
-        suffixes = set(re.findall(r'"(\.[^"]+\.weight)"', patch))
+        initializer = patch.partition("for (const char* suffix : {")[2].partition("})")[0]
+        suffixes = set(re.findall(r'"(\.[^"]+\.weight)"', initializer))
         self.assertEqual(expected, suffixes)
 
 

@@ -1,7 +1,7 @@
 diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
 --- a/src/core/backend_fit.cpp
 +++ b/src/core/backend_fit.cpp
-@@ -96,7 +96,32 @@ namespace sd::backend_fit {
+@@ -96,7 +96,36 @@ namespace sd::backend_fit {
          return false;
      }
  
@@ -19,6 +19,10 @@ diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
 +    // No backend gathers rows from FP8 (support_get_rows() in ggml_block.hpp),
 +    // so the blocks that look rows up load an FP8 table as F32, not F16.
 +    static bool is_fp8_lookup_table(const std::string& name) {
++        // Some T5 checkpoints store an unused second copy of shared.weight.
++        if (ends_with(name, ".t5xxl.transformer.encoder.embed_tokens.weight")) {
++            return false;
++        }
 +        for (const char* suffix : {".token_embedding.weight", ".shared.weight", ".embed_tokens.weight",
 +                                   ".relative_attention_bias.weight", ".pos_embed.weight", ".embed.weight",
 +                                   ".addition_t_embedding.weight", ".embed_image_indicator.weight"}) {
@@ -34,7 +38,7 @@ diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
          int64_t bytes[3]          = {0, 0, 0};
          int64_t largest_tensor[3] = {0, 0, 0};
          for (const auto& [name, stored_tensor] : loader.get_tensor_storage_map()) {
-@@ -110,6 +135,11 @@ namespace sd::backend_fit {
+@@ -110,6 +139,11 @@ namespace sd::backend_fit {
              } else if (override_wtype != GGML_TYPE_COUNT && loader.tensor_should_be_converted(ts, override_wtype)) {
                  ts.type = override_wtype;
              }
