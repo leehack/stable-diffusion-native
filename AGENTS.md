@@ -30,7 +30,8 @@ Guidance for coding agents working in `stable-diffusion-native`.
   flush early or force `_exit` from a wrapper exit callback. Owned static
   retention does not protect driver/BLAS destructors or a live Dart VM.
   Changes need the native and Dart host-shutdown matrix again; raw live-isolate
-  C exit is diagnostic and outside the accepted host contract.
+  C exit is diagnostic and outside the accepted host contract; a free from an
+  exit handler registered before the first GPU load is such a case.
 - An export that reads the library's statics without a tracked object, as a
   device query reads ggml's registry, is an `SdDartStaticsCall`: teardown
   returns at once when nothing is tracked, unless such a call is in flight.
