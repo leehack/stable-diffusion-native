@@ -18,7 +18,7 @@
 // waits and frees, do not apply. `exit-in-generation`, `exit-in-load` and
 // `exit-status` exit with a call in flight, which ends the process on Linux
 // before the host's own exit handlers. `generate-through-exit` and
-// `join-idle` are what a Linux exit goes on to with no call in flight.
+// `join-idle` and `join-idle-late` are what a Linux exit goes on to with no call in flight.
 //
 // `generate` only loads, generates and frees, to tell whether the backend can
 // compute on this machine at all. Where it cannot, SD_EXIT_TEARDOWN_LOAD_ONLY
@@ -698,10 +698,13 @@ void join_worker_at_exit() {
 
 // A worker that the host joins at exit frees its context then. Where exit()
 // frees nothing, the free returns at once and the worker is not blocked.
-int test_join_idle(const char* model, const char* backend) {
-    join_worker_at_exit();
+// `join-idle-late` registers the handler after the load and a generation, so it
+// runs before the exit handlers a GPU driver registered while preparing them.
+int test_join_idle(const char* model, const char* backend, bool register_after_load = false) {
+    if (!register_after_load) join_worker_at_exit();
     static sd_ctx_t* context = load(model, backend);
     CHECK(load_only || generate(context, 1) == 1);
+    if (register_after_load) join_worker_at_exit();
     host_worker = new std::thread([] {
         while (!host_exiting.load()) {
             sleep_ms(1);
@@ -911,8 +914,8 @@ int main(int argc, char** argv) {
         if (scenario == "host-shutdown-generation" || scenario == "host-shutdown-load") {
             return test_host_shutdown(model, backend, scenario == "host-shutdown-generation");
         }
-        if (scenario == "join-idle") {
-            return test_join_idle(model, backend);
+        if (scenario == "join-idle" || scenario == "join-idle-late") {
+            return test_join_idle(model, backend, scenario == "join-idle-late");
         }
     }
     std::fprintf(stderr, "usage: %s make-model <model> [<hidden> [<caption>]] | <scenario> <model> <backend>|default [<size>]\n", argv[0]);

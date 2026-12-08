@@ -17,6 +17,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from test_exit_teardown_runtime import classify_raw_exit, requires_clean_exit
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCES = [
     REPO_ROOT / "src" / "sd_dart_device.cpp",
@@ -144,6 +146,50 @@ class ExitTeardownTest(unittest.TestCase):
                 self.require(self.supports(flag),
                              f"{COMPILER} cannot build or run {flag} binaries")
                 self.build_and_run(flag)
+
+
+RESIDENCY_ASSERT = (
+    "ggml-metal-device.m:1041: GGML_ASSERT([rsets->data count] == 0) failed\n")
+SIGBUS_CRASH = (
+    "===== CRASH =====\n"
+    "si_signo=Bus error: 10(10), si_code=BUS_ADRALN(1), si_addr=0x8231816f8e30b145\n"
+    "version=3.14.0\n")
+
+
+class ClassifyRawExitTest(unittest.TestCase):
+    """Recorded stderr of a raw `free_sd_ctx` racing C `exit()` on Metal."""
+
+    def test_clean_exit(self) -> None:
+        self.assertEqual("clean", classify_raw_exit(0, ""))
+
+    def test_residency_assert(self) -> None:
+        self.assertEqual("residency assert", classify_raw_exit(134, RESIDENCY_ASSERT))
+
+    def test_sigbus_reported_through_the_vm_crash_handler(self) -> None:
+        self.assertEqual("other signal (Bus error)", classify_raw_exit(134, SIGBUS_CRASH))
+
+    def test_sigbus_text_with_a_zero_return_code(self) -> None:
+        self.assertEqual("other signal (Bus error)", classify_raw_exit(0, SIGBUS_CRASH))
+
+    def test_killed_by_a_signal(self) -> None:
+        self.assertEqual("other signal (SIGSEGV)", classify_raw_exit(-11, ""))
+
+    def test_failure_without_a_signal(self) -> None:
+        self.assertEqual("exit code 3", classify_raw_exit(3, ""))
+
+
+class RequiresCleanExitTest(unittest.TestCase):
+    def test_cpu_requires_every_scenario(self) -> None:
+        for scenario in ("idle", "join-idle", "join-idle-late"):
+            self.assertTrue(requires_clean_exit("cpu", scenario, False), scenario)
+
+    def test_vulkan_only_reports_without_the_requirement(self) -> None:
+        self.assertFalse(requires_clean_exit("Vulkan0", "idle", False))
+
+    def test_required_vulkan_run_fails_on_every_scenario_but_join_idle(self) -> None:
+        self.assertTrue(requires_clean_exit("Vulkan0", "dispose", True))
+        self.assertTrue(requires_clean_exit("Vulkan0", "join-idle-late", True))
+        self.assertFalse(requires_clean_exit("Vulkan0", "join-idle", True))
 
 
 if __name__ == "__main__":

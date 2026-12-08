@@ -7,9 +7,13 @@ Needs the macOS runtime of this host under `bin/` (`tools/build.py build
 On Linux, where the host stops workers before ordinary exit(), it runs
 cooperative shutdown scenarios against a built Linux target: set
 `SD_EXIT_TEARDOWN_TARGET` to its name. They have to pass on the CPU. What a
-Vulkan target does on its first Vulkan device is reported and not failed.
+Vulkan target does on its first Vulkan device is reported and not failed,
+unless SD_REQUIRE_VULKAN_EXIT is set.
 
     SD_REQUIRE_RUNTIME=1            fail instead of skipping
+    SD_REQUIRE_VULKAN_EXIT=1        on a Vulkan device, fail unless every Linux
+                                    scenario but `join-idle` is clean, as on
+                                    the CPU; set it on a hardware GPU
     SD_REQUIRE_DART=1               fail when no Dart SDK is on PATH; the
                                     Dart VM harness skips without one
     SD_REQUIRE_METAL_GENERATION=1   fail when the default device cannot run a
@@ -33,6 +37,7 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -75,8 +80,18 @@ BACKENDS = ("default", "cpu")
 # joins its worker.
 # Raw exit with live dependency-using workers is outside the host contract.
 # Keep those cases in the native probe for diagnostics, not release readiness.
-LINUX_SCENARIOS = ("idle", "dispose", "log", "idle-untracked", "join-idle",
+LINUX_SCENARIOS = ("idle", "dispose", "log", "idle-untracked", "join-idle", "join-idle-late",
                    "host-shutdown-generation", "host-shutdown-load")
+# Frees a hardware-GPU context from an exit handler registered before the
+# driver loaded, so after the driver's own exit handlers: outside the host
+# contract, reported on a Vulkan device and never required.
+DRIVER_ORDER_SCENARIOS = ("join-idle",)
+REQUIRE_VULKAN_EXIT = bool(os.environ.get("SD_REQUIRE_VULKAN_EXIT"))
+
+
+def requires_clean_exit(backend: str, scenario: str, require_vulkan: bool) -> bool:
+    """Whether an unclean Linux outcome fails the test, not only warns."""
+    return backend == "cpu" or (require_vulkan and scenario not in DRIVER_ORDER_SCENARIOS)
 # The status a scenario passes to exit(), where it is not 0, and what it
 # leaves in stdio's buffer when it exits with a call in flight.
 EXIT_STATUS = {"exit-status": 37}
@@ -85,6 +100,26 @@ BUFFERED_OUTPUT = {"host-shutdown-generation": "COOPERATIVE_BUFFERED_OUTPUT",
                    "exit-in-load": "loading on"}
 METAL_ABORT = "[rsets->data count] == 0"
 SCENARIO_ENV = {"ASAN_OPTIONS": "detect_leaks=0"}
+CRASH_SIGNAL = re.compile(r"si_signo=([^:(\n]+)")
+
+
+def classify_raw_exit(returncode: int, stderr: str) -> str:
+    """How a raw (untracked) exit ended, from its stderr and return code.
+
+    The Dart VM's crash handler aborts after printing the signal, so a signal
+    can arrive as return code 134 (or 0), and only stderr tells it apart from
+    the residency assert.
+    """
+    if METAL_ABORT in stderr:
+        return "residency assert"
+    crash = CRASH_SIGNAL.search(stderr)
+    if crash:
+        return f"other signal ({crash.group(1).strip()})"
+    if "===== CRASH =====" in stderr:
+        return "other signal"
+    if returncode < 0:
+        return f"other signal ({signal.Signals(-returncode).name})"
+    return "clean" if returncode == 0 else f"exit code {returncode}"
 
 
 def sanitized_library(sanitizer: str, target: build.Target = TARGET) -> Path:
@@ -192,9 +227,11 @@ class ExitWaitRuntimeTest(unittest.TestCase):
                     detail = last_line or detail
                 summary = ", ".join(f"{count} {ended}" for ended, count in sorted(outcomes.items()))
                 message = (f"{self.target.name} on {backend}: {scenario}, {RUNS} runs: {summary}"
-                           + (f"; last line: {detail}" if detail else ""))
-                if backend == "cpu":
-                    with self.subTest(scenario=scenario):
+                           + (f"; last line: {detail}" if detail else "")
+                           + ("; it frees during exit after the driver's exit handlers"
+                              if scenario in DRIVER_ORDER_SCENARIOS and backend != "cpu" else ""))
+                if requires_clean_exit(backend, scenario, REQUIRE_VULKAN_EXIT):
+                    with self.subTest(scenario=scenario, backend=backend):
                         self.assertEqual({"clean"}, set(outcomes), message)
                 elif set(outcomes) != {"clean"}:
                     annotate("warning", message)
@@ -328,13 +365,18 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
                     with self.subTest(model=Path(model).name, scenario=scenario, run=attempt):
                         result = run(scenario, "tracked", model, size, attempt)
                         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-            # The control: with upstream's functions the same exits abort where
-            # Metal residency sets are live, and nowhere else.
-            aborted = [scenario for scenario in DART_SCENARIOS
-                       if METAL_ABORT in run(scenario, "raw", model, size).stderr]
-            print(f"note: with upstream's functions on {backend}, {len(aborted)} of "
-                  f"{len(DART_SCENARIOS)} Dart scenarios aborted in ggml-metal "
-                  f"({Path(model).name})", flush=True)
+            # The control: with upstream's functions the same exits can die
+            # where Metal residency sets are live, through the assert or
+            # through buffer-type statics that exit() already destroyed.
+            outcomes: dict[str, int] = {}
+            for scenario in DART_SCENARIOS:
+                for attempt in range(RUNS):
+                    raw = run(scenario, "raw", model, size, attempt)
+                    ended = classify_raw_exit(raw.returncode, raw.stderr)
+                    outcomes[ended] = outcomes.get(ended, 0) + 1
+            summary = ", ".join(f"{count} {ended}" for ended, count in sorted(outcomes.items()))
+            print(f"note: with upstream's functions on {backend}, {len(DART_SCENARIOS) * RUNS} "
+                  f"Dart runs ({Path(model).name}): {summary}", flush=True)
 
     @unittest.skipUnless(LLAMADART, "set SD_EXIT_TEARDOWN_LLAMADART to a libllamadart.dylib")
     def test_shares_a_process_with_libllamadart(self) -> None:

@@ -257,8 +257,12 @@ What is guaranteed:
   that imports the system function instead.
 - **Callers that do not use it are unaffected.** A context from `new_sd_ctx`
   is not tracked, and exiting with one alive behaves as before, the Metal
-  abort included. Another ggml in the process, such as libllamadart's with
-  its own copy of this registry, is not touched either.
+  abort included. A raw `free_sd_ctx` still running on another thread when C
+  `exit()` begins can also die with SIGBUS or SIGSEGV, through ggml-metal's
+  buffer-type statics that `exit()` has already destroyed; the tracked
+  `sd_dart_exit_free` is waited for and does not. Another ggml in the
+  process, such as libllamadart's with its own copy of this registry, is not
+  touched either.
 
 What is not:
 
@@ -316,8 +320,19 @@ retention cannot protect external GPU-driver or BLAS destructors. C exit while
 those dependency-using workers remain alive is outside this contract. A timeout
 does not establish quiescence; normal exit must wait or the host must explicitly
 choose its own abrupt termination policy. Apple automatic teardown, explicit
-teardown, Android and Windows are unchanged. musl and hardware GPU exit behavior
-remain unqualified.
+teardown, Android and Windows are unchanged. musl exit behavior remains
+unqualified.
+
+A context on a hardware GPU must be freed before C exit begins, or from an exit
+handler registered after the first load and generation on that device. The
+driver registers its own exit handlers while it loads and builds its first
+pipelines, and a handler registered earlier runs after them: a free from it calls into a driver that has already torn itself down. On
+an NVIDIA L4 (driver 580.196.07, Vulkan) the `join-idle` scenario, which frees
+from such a handler, died with SIGSEGV in 3 of 3 runs, in
+`ggml_vk_command_pool_cleanup`, calling an address no library maps any more.
+`join-idle-late`, the same host with its handler registered after the load and a generation, and
+every other Linux scenario exited cleanly there. `SD_REQUIRE_VULKAN_EXIT=1`
+makes the exit tests require that on a hardware GPU.
 
 The rejected Linux candidate skipped earlier host callbacks and deadlocked
 when its unconditional `fflush(NULL)` met a worker's FILE lock that an earlier
