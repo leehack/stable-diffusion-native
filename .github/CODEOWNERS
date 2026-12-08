@@ -6,6 +6,8 @@
 /tools/vulkan_tri.py @leehack
 /tools/runtime_archive.py @leehack
 /tests/test_vulkan_tri*.py @leehack
+/patches/ggml_vulkan_fp16_zero.patch @leehack
+/tests/test_vulkan_fp16_zero.py @leehack
 /tests/fixtures/vulkan/ @leehack
 /docs/vulkan_tri_guard.md @leehack
 /tools/windows_runtime.py @leehack

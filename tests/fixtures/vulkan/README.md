@@ -5,7 +5,8 @@ replaced by `D_TYPE(0.0)`. SHA-256:
 
 Reproduce with shaderc/glslc using `-fshader-stage=compute
 --target-env=vulkan1.2 -O -DA_TYPE=float16_t -DD_TYPE=float16_t`, including
-GGML's `vulkan-shaders` directory. The regression suite compiles the actual
-pinned source when glslc is available. Deterministic mutations replace its
+GGML's `vulkan-shaders` directory. The fixture is what the carried
+`ggml_vulkan_fp16_zero.patch` compiles to; `tests/test_vulkan_fp16_zero.py`
+compiles the patched pinned source when glslc is available. Deterministic mutations replace its
 rejected-branch float32 zero constant with NaN/nonzero or remove its use;
 they exercise the validator on every platform without a GPU or SDK.

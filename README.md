@@ -670,6 +670,7 @@ The two ggml Apple allocator backports remain historical controls; this exact
 candidate selects upstream's equivalent allocation/free sources experimentally.
 They are not declared retired: original iOS causal qualification is pending.
 Build info records actual patch application separately from the patch inventory.
+Vulkan targets also apply the `ggml_vulkan_fp16_zero.patch` shader backport.
 
 The image generation struct grows from 552 to 560 bytes: `control_type` is at
 offset 552 and defaults to `SD_CONTROL_TYPE_NONE` (0). The new initializer
