@@ -166,10 +166,10 @@ class ClassifyRawExitTest(unittest.TestCase):
         self.assertEqual("residency assert", classify_raw_exit(134, RESIDENCY_ASSERT))
 
     def test_sigbus_reported_through_the_vm_crash_handler(self) -> None:
-        self.assertEqual("other signal (SIGBUS)", classify_raw_exit(134, SIGBUS_CRASH))
+        self.assertEqual("other signal (Bus error)", classify_raw_exit(134, SIGBUS_CRASH))
 
     def test_sigbus_text_with_a_zero_return_code(self) -> None:
-        self.assertEqual("other signal (SIGBUS)", classify_raw_exit(0, SIGBUS_CRASH))
+        self.assertEqual("other signal (Bus error)", classify_raw_exit(0, SIGBUS_CRASH))
 
     def test_killed_by_a_signal(self) -> None:
         self.assertEqual("other signal (SIGSEGV)", classify_raw_exit(-11, ""))

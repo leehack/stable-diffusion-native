@@ -100,7 +100,7 @@ BUFFERED_OUTPUT = {"host-shutdown-generation": "COOPERATIVE_BUFFERED_OUTPUT",
                    "exit-in-load": "loading on"}
 METAL_ABORT = "[rsets->data count] == 0"
 SCENARIO_ENV = {"ASAN_OPTIONS": "detect_leaks=0"}
-CRASH_SIGNAL = re.compile(r"si_signo=[^(\n]*\((\d+)\)")
+CRASH_SIGNAL = re.compile(r"si_signo=([^:(\n]+)")
 
 
 def classify_raw_exit(returncode: int, stderr: str) -> str:
@@ -114,7 +114,7 @@ def classify_raw_exit(returncode: int, stderr: str) -> str:
         return "residency assert"
     crash = CRASH_SIGNAL.search(stderr)
     if crash:
-        return f"other signal ({signal.Signals(int(crash.group(1))).name})"
+        return f"other signal ({crash.group(1).strip()})"
     if "===== CRASH =====" in stderr:
         return "other signal"
     if returncode < 0:
