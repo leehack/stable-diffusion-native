@@ -1,6 +1,6 @@
 // Exit teardown against a built runtime and a real sd_ctx_t.
 //
-// Usage: exit_teardown_runtime_test make-model <model> [<hidden>]
+// Usage: exit_teardown_runtime_test make-model <model> [<hidden> [<caption>]]
 //        exit_teardown_runtime_test <scenario> <model> <backend>|default [<size>]
 //
 // `make-model` writes a PixArt model with one small transformer block, a
@@ -231,8 +231,8 @@ bool write_model(const char* path, const Tensors& tensors) {
 // The rest are whatever its own validation asks for: a load that fails names
 // each missing tensor and the shape it wants, so the model follows the
 // pinned upstream revision without a tensor list to maintain.
-int make_model(const char* path, int64_t hidden) {
-    const int64_t caption = 16, vocabulary = 32128;
+int make_model(const char* path, int64_t hidden, int64_t caption) {
+    const int64_t vocabulary = 32128;
     const std::string dit = "model.diffusion_model.";
     const std::string t5  = "text_encoders.t5xxl.transformer.";
     Tensors tensors       = {
@@ -851,8 +851,9 @@ int main(int argc, char** argv) {
     // The scenarios are about what teardown does once the calls in flight
     // have ended. A busy machine must not turn that into the timeout.
     sd_dart_exit_set_wait_ms(120000, 120000);
-    if ((argc == 3 || argc == 4) && scenario == "make-model") {
-        return make_model(argv[2], argc == 4 ? std::atoll(argv[3]) : 32);
+    if (argc >= 3 && argc <= 5 && scenario == "make-model") {
+        return make_model(argv[2], argc >= 4 ? std::atoll(argv[3]) : 32,
+                          argc == 5 ? std::atoll(argv[4]) : 16);
     }
     if (argc == 4 || argc == 5) {
         const char* model   = argv[2];
@@ -914,6 +915,6 @@ int main(int argc, char** argv) {
             return test_join_idle(model, backend);
         }
     }
-    std::fprintf(stderr, "usage: %s make-model <model> [<hidden>] | <scenario> <model> <backend>|default [<size>]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s make-model <model> [<hidden> [<caption>]] | <scenario> <model> <backend>|default [<size>]\n", argv[0]);
     return 2;
 }

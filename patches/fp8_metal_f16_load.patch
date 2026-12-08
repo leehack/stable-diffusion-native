@@ -1,7 +1,7 @@
 diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
 --- a/src/core/backend_fit.cpp
 +++ b/src/core/backend_fit.cpp
-@@ -96,7 +96,19 @@ namespace sd::backend_fit {
+@@ -96,7 +96,32 @@ namespace sd::backend_fit {
          return false;
      }
  
@@ -16,18 +16,31 @@ diff --git a/src/core/backend_fit.cpp b/src/core/backend_fit.cpp
 +#endif
 +    }
 +
++    // No backend gathers rows from FP8 (support_get_rows() in ggml_block.hpp),
++    // so the blocks that look rows up load an FP8 table as F32, not F16.
++    static bool is_fp8_lookup_table(const std::string& name) {
++        for (const char* suffix : {".token_embedding.weight", ".shared.weight", ".embed_tokens.weight",
++                                   ".relative_attention_bias.weight", ".pos_embed.weight", ".embed.weight",
++                                   ".addition_t_embedding.weight", ".embed_image_indicator.weight"}) {
++            if (ends_with(name, suffix)) {
++                return true;
++            }
++        }
++        return false;
++    }
++
      static std::vector<Component> estimate_components(ModelLoader& loader, ggml_type override_wtype) {
 +        const bool fp8_as_f16     = metal_loads_fp8_as_f16();
          int64_t bytes[3]          = {0, 0, 0};
          int64_t largest_tensor[3] = {0, 0, 0};
          for (const auto& [name, stored_tensor] : loader.get_tensor_storage_map()) {
-@@ -110,6 +122,11 @@ namespace sd::backend_fit {
+@@ -110,6 +135,11 @@ namespace sd::backend_fit {
              } else if (override_wtype != GGML_TYPE_COUNT && loader.tensor_should_be_converted(ts, override_wtype)) {
                  ts.type = override_wtype;
              }
 +#ifndef SD_USE_UPSTREAM_GGML
 +            if (fp8_as_f16 && (ts.type == GGML_TYPE_F8_E4M3 || ts.type == GGML_TYPE_F8_E5M2)) {
-+                ts.type = GGML_TYPE_F16;
++                ts.type = is_fp8_lookup_table(ts.name) ? GGML_TYPE_F32 : GGML_TYPE_F16;
 +            }
 +#endif
              const int64_t tensor_bytes = (int64_t)ts.nbytes() + 64;
