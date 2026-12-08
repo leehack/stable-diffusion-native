@@ -36,6 +36,7 @@ ANDROID_PLATFORM = "android-28"
 # Cortex-A55/A75 or newer. Consumers must probe `asimddp` before loading.
 ANDROID_ARM64_CPU_ARCH = "armv8.2-a+dotprod+fp16"
 ANDROID_PAGE_SIZE = 16384
+VULKAN_SHADER_PATCH = "ggml_vulkan_fp16_zero.patch"
 
 COMMON_CMAKE_ARGS = [
     "-DCMAKE_BUILD_TYPE=Release",
@@ -273,8 +274,13 @@ def build(target: Target, jobs: int) -> Path:
     for header in HEADERS:
         shutil.copy2(header, out_dir / "include" / header.name)
 
+    applied_patches = (work_dir / "sd_native_applied_patches.txt").read_text().splitlines()
     vulkan_tri = None
     if 'vulkan' in target.accelerators:
+        # Without it glslang can store garbage for a rejected triangle or
+        # diagonal element, and the byte guard below covers tri_f16 only.
+        if VULKAN_SHADER_PATCH not in applied_patches:
+            fail(f"{target.name} compiled its shaders without patches/{VULKAN_SHADER_PATCH}")
         from vulkan_tri import build_record, validate_artifact
         vulkan_tri = build_record(work_dir)
         validate_artifact(out_dir / 'lib' / target.library, vulkan_tri)
@@ -289,7 +295,7 @@ def build(target: Target, jobs: int) -> Path:
         # upstream.patches is the retained patch inventory, including historical
         # allocator controls. Record actual target application separately.
         "patchApplication": {
-            "applied": (work_dir / "sd_native_applied_patches.txt").read_text().splitlines(),
+            "applied": applied_patches,
             "appleAllocatorSource": (work_dir / "sd_native_apple_allocator_selection.txt").read_text().strip(),
         },
         "cmakeArgs": [a for a in cmake_args if not a.startswith("-DCMAKE_SHARED_LINKER_FLAGS")],
