@@ -131,6 +131,61 @@ if(allocator_selection STREQUAL "backport")
         sd_native_carry_patch(ggml_metal_apple_vm_allocate.patch TARGET ggml-metal ggml/src/ggml-metal/ggml-metal-device.m)
     endif()
 endif()
+# ggml compiles each Vulkan shader through its own generator command, which
+# names the submodule's file. A patched shader gets its own generator run on
+# the build-tree copy, and that output replaces upstream's in ggml-vulkan.
+function(sd_native_carry_shader_patch patch)
+    set(shader_subdir ggml/src/ggml-vulkan/vulkan-shaders)
+    set(paths)
+    foreach(shader IN LISTS ARGN)
+        list(APPEND paths "${shader_subdir}/${shader}")
+    endforeach()
+    sd_native_carry_patch(${patch} TARGET ggml-vulkan ${paths})
+    get_filename_component(name "${patch}" NAME_WE)
+    set(shader_dir "${CMAKE_BINARY_DIR}/patched/${name}/${shader_subdir}")
+    # glslc resolves a shader's quoted includes next to it.
+    file(GLOB includes "${SD_NATIVE_UPSTREAM_DIR}/${shader_subdir}/*.glsl")
+    file(COPY ${includes} DESTINATION "${shader_dir}")
+    get_target_property(binary_dir ggml-vulkan BINARY_DIR)
+    get_target_property(sources ggml-vulkan SOURCES)
+    set(generator "${CMAKE_BINARY_DIR}/$<CONFIG>/vulkan-shaders-gen")
+    if(CMAKE_HOST_WIN32)
+        string(APPEND generator ".exe")
+    endif()
+    set(generated)
+    foreach(shader IN LISTS ARGN)
+        set(upstream_cpp "${binary_dir}/${shader}.cpp")
+        if(NOT "${upstream_cpp}" IN_LIST sources)
+            message(FATAL_ERROR "patches/${patch}: ggml-vulkan does not generate ${shader}.cpp")
+        endif()
+        set(patched_cpp "${shader_dir}/${shader}.cpp")
+        add_custom_command(
+            OUTPUT "${patched_cpp}"
+            COMMAND "${generator}"
+                --glslc "${Vulkan_GLSLC_EXECUTABLE}"
+                --source "${shader_dir}/${shader}"
+                --output-dir "${binary_dir}/vulkan-shaders.spv"
+                --target-hpp "${binary_dir}/ggml-vulkan-shaders.hpp"
+                --target-cpp "${patched_cpp}"
+            DEPENDS "${shader_dir}/${shader}" vulkan-shaders-gen
+            COMMENT "Generate vulkan shaders for patched ${shader}"
+            VERBATIM)
+        list(REMOVE_ITEM sources "${upstream_cpp}")
+        list(APPEND sources "${patched_cpp}")
+        list(APPEND generated "${patched_cpp}")
+        set_source_files_properties("${shader_dir}/${shader}" TARGET_DIRECTORY ggml-vulkan
+            PROPERTIES HEADER_FILE_ONLY TRUE)
+        set_source_files_properties("${patched_cpp}" TARGET_DIRECTORY ggml-vulkan
+            PROPERTIES GENERATED TRUE)
+    endforeach()
+    # A custom command only reaches targets of its own directory.
+    add_custom_target(sd_native_${name} DEPENDS ${generated})
+    add_dependencies(ggml-vulkan sd_native_${name})
+    set_property(TARGET ggml-vulkan PROPERTY SOURCES ${sources})
+endfunction()
+if(TARGET ggml-vulkan)
+    sd_native_carry_shader_patch(ggml_vulkan_fp16_zero.patch tri.comp diag.comp)
+endif()
 file(WRITE "${CMAKE_BINARY_DIR}/sd_native_apple_allocator_selection.txt" "${allocator_selection}\n")
 message(STATUS "Apple allocator source: ${allocator_selection}; iOS qualification/retirement remains pending (#20)")
 

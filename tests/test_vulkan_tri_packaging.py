@@ -118,7 +118,8 @@ class VulkanEntryPointTest(unittest.TestCase):
         generated.parent.mkdir(parents=True)
         generated.write_bytes(FIXTURE.read_bytes())
         (build_root / TARGET.name / 'sd_native_msvc_toolset.txt').write_text(TOOLSET)
-        (build_root / TARGET.name / 'sd_native_applied_patches.txt').write_text('pickle_line_span.patch\n')
+        applied = build_root / TARGET.name / 'sd_native_applied_patches.txt'
+        applied.write_text(f'pickle_line_span.patch\n{build.VULKAN_SHADER_PATCH}\n')
         (build_root / TARGET.name / 'sd_native_apple_allocator_selection.txt').write_text('upstream-experimental\n')
         with patch.object(build, 'BUILD_ROOT', build_root), patch.object(build, 'BIN_ROOT', self.bin), \
              patch.object(build, 'HEADER', FIXTURE), patch.object(build, 'HEADERS', []), \
@@ -130,6 +131,10 @@ class VulkanEntryPointTest(unittest.TestCase):
             build.build(TARGET, 1)
             generated.write_bytes(bad_module())
             with self.assertRaisesRegex(ValueError, 'positive zero'):
+                build.build(TARGET, 1)
+            generated.write_bytes(FIXTURE.read_bytes())
+            applied.write_text('pickle_line_span.patch\n')
+            with self.assertRaises(SystemExit):
                 build.build(TARGET, 1)
 
 

@@ -1,9 +1,12 @@
 # Vulkan triangle artifact guard
 
-Some GLSL compilers turn GGML's `tri.comp` `D_TYPE(0)` into a NaN in the
-`tri_f16` module. Two builds of identical sources can differ. The owner source
-and upstream submodule remain unchanged; compilation is allowed to finish,
-then the exact generated and embedded bytes must pass the guard before release.
+glslang before 16.7.0 compiles GGML's `D_TYPE(0)` (`float16_t(0)` with only
+`GL_EXT_shader_16bit_storage`) from uninitialized bytes, so `tri_f16` can store
+NaN for a rejected element and two builds of identical sources can differ.
+`patches/ggml_vulkan_fp16_zero.patch` writes `D_TYPE(0.0)` in `tri.comp` and
+`diag.comp`, and `tools/build.py` fails a Vulkan target that did not apply it.
+The guard stays as the byte proof: the exact generated and embedded bytes must
+pass it before release.
 A rejected build is not qualified by a passing retry or by another target.
 
 `tools/vulkan_tri.py` admits the reviewed 6352-byte and 6388-byte module
@@ -36,7 +39,7 @@ A compiler or upstream update that changes the layout needs a fresh independent
 source/module review and negative controls before adding an identity. Do not
 refresh fingerprints merely to make a failed candidate pass. A source/compiler
 workaround can be carried only under `patches/README.md`, including its required
-upstream retirement link; this guard does not claim such a fix has landed.
+upstream retirement link.
 
 `tests/test_vulkan_tri.py` covers module, flow, layout and metadata failures.
 `tests/test_vulkan_tri_packaging.py` exercises the real build, artifact validator,

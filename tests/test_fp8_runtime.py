@@ -46,6 +46,7 @@ COMPILER = os.environ.get("CXX") or shutil.which("c++")
 MODEL_WRITER = REPO_ROOT / "tests" / "native" / "exit_teardown_runtime_test.cpp"
 PROBE = REPO_ROOT / "tests" / "native" / "fp8_runtime_test.cpp"
 GGML_METAL = REPO_ROOT / "third_party" / "stable-diffusion.cpp" / "ggml" / "src" / "ggml-metal"
+PINNED_MODELS = REPO_ROOT / "third_party" / "stable-diffusion.cpp" / "src" / "model"
 # Mean absolute difference per channel byte between two images of one device
 # that should match. An M4 Max measured at most 0.11 on the CPU and 0 on Metal.
 MAX_MEAN_DIFFERENCE = 0.5
@@ -200,8 +201,9 @@ class RuntimeTestCase(unittest.TestCase):
                 check=True)
             binaries[source] = binary
         cls.probe = binaries[PROBE]
+        cls.model_writer = binaries[MODEL_WRITER]
         source_model = work / "model.safetensors"
-        subprocess.run([str(binaries[MODEL_WRITER]), "make-model", str(source_model)],
+        subprocess.run([str(cls.model_writer), "make-model", str(source_model)],
                        check=True, timeout=600, capture_output=True)
         cls.models = {dtype: work / f"{dtype.lower()}.safetensors" for dtype in WEIGHT_TYPES}
         cls.converted = write_weight_copies(source_model, cls.models)
@@ -300,6 +302,54 @@ class Fp8RuntimeTest(RuntimeTestCase):
         self.assertEqual({dtype: planned["F16"] for dtype in planned}, planned,
                          "auto-fit plans FP8 weights below the F16 size Metal loads them at")
 
+    def text_encoder_sizes(self, model: Path, device: str) -> tuple[int, float]:
+        result = subprocess.run([str(self.probe), "plan", str(model), device],
+                                capture_output=True, text=True, timeout=600)
+        self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
+        plan = re.search(r"Conditioner +params +(\d+) MiB", result.stdout)
+        allocation = re.search(r"text_encoders ([\d.]+)MB\(VRAM\)", result.stdout)
+        self.assertIsNotNone(plan, f"no auto-fit plan:\n{result.stdout}")
+        self.assertIsNotNone(allocation, f"no text encoder allocation on Metal:\n{result.stdout}")
+        return int(plan.group(1)), float(allocation.group(1))
+
+    def test_auto_fit_plans_the_loaded_text_encoder_size(self) -> None:
+        metal = [device for device in self.gpus() if device.startswith("MTL")]
+        if not metal:
+            self.skipTest(f"no Metal device in {self.devices}")
+        work = Path(self.directory.name)
+        source = work / "wide.safetensors"
+        # Auto-fit rounds to whole MiB. Widen T5 so the lookup table dominates.
+        subprocess.run([str(self.model_writer), "make-model", str(source), "32", "256"],
+                       check=True, timeout=600, capture_output=True)
+        models = {dtype: work / f"wide-{dtype.lower()}.safetensors" for dtype in WEIGHT_TYPES}
+        write_weight_copies(source, models)
+        for device in metal:
+            for dtype, model in models.items():
+                with self.subTest(device=device, dtype=dtype):
+                    planned, loaded = self.text_encoder_sizes(model, device)
+                    receipt = f"text encoder planned {planned} MiB, loaded {loaded} MiB"
+                    self.assertGreaterEqual(planned, loaded - 1, receipt)
+                    self.assertLessEqual(planned, loaded + 2, receipt)
+                    if dtype not in FP8_TYPES:
+                        continue
+
+                    # Standalone T5 checkpoints also ship an unused copy of shared.weight.
+                    prefix = "text_encoders.t5xxl.transformer."
+                    shared = prefix + "shared.weight"
+                    duplicate = prefix + "encoder.embed_tokens.weight"
+                    header, data = read_safetensors(model)
+                    blobs = {name: data[info["data_offsets"][0]:info["data_offsets"][1]]
+                             for name, info in header.items()}
+                    header[duplicate] = dict(header[shared])
+                    blobs[duplicate] = blobs[shared]
+                    with_duplicate = work / f"duplicate-{model.name}"
+                    write_safetensors(with_duplicate, header, blobs)
+                    duplicate_plan, duplicate_loaded = self.text_encoder_sizes(with_duplicate, device)
+                    self.assertEqual(loaded, duplicate_loaded)
+                    duplicate_mib = (2 * math.prod(header[shared]["shape"]) + 64) / 1024**2
+                    self.assertIn(duplicate_plan - planned, (math.floor(duplicate_mib), math.ceil(duplicate_mib)),
+                                  f"unused T5 table increased the plan from {planned} to {duplicate_plan} MiB")
+
 
 FALLBACK_WARNING = "do not support the immediately LoRA apply mode; using at_runtime instead"
 APPLIED = re.compile(r"\((\d+) / (\d+)\) LoRA tensors have been applied")
@@ -395,6 +445,26 @@ class PinnedGgmlMetalTest(unittest.TestCase):
         self.assertNotRegex(kernels, r"(?i)kernel_mul_m[mv]\w*_fp?8",
                             "ggml-metal now has an FP8 matrix kernel; "
                             "re-evaluate patches/fp8_metal_f16_load.patch")
+
+    def test_fp8_fit_covers_pinned_lookup_tables(self) -> None:
+        clip = PINNED_MODELS / "te" / "clip.hpp"
+        if not clip.is_file():
+            if os.environ.get("CI"):
+                self.fail("third_party/stable-diffusion.cpp is not checked out")
+            self.skipTest("third_party/stable-diffusion.cpp is not checked out")
+        embedding = re.compile(r'blocks\["([^"]+)"\]\s*=[^;]*?(?:\bEmbedding\s*\(|make_shared<Embedding>)')
+        keys = {key + ".weight" for path in PINNED_MODELS.rglob("*")
+                if path.suffix in (".h", ".hpp", ".cpp")
+                for key in embedding.findall(path.read_text())}
+        self.assertTrue(keys, "no Embedding blocks found in the pin")
+        clip_keys = re.findall(r'params\["([^"]+)"\]\s*=\s*ggml_new_tensor_2d\(ctx,\s*token_wtype,',
+                               clip.read_text())
+        self.assertTrue(clip_keys, "no CLIPEmbeddings token table found in the pin")
+        expected = {"." + key for key in keys.union(clip_keys)}
+        patch = (REPO_ROOT / "patches" / "fp8_metal_f16_load.patch").read_text()
+        initializer = patch.partition("for (const char* suffix : {")[2].partition("})")[0]
+        suffixes = set(re.findall(r'"(\.[^"]+\.weight)"', initializer))
+        self.assertEqual(expected, suffixes)
 
 
 if __name__ == "__main__":

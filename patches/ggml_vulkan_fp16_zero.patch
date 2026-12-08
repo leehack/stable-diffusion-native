@@ -1,0 +1,24 @@
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/diag.comp b/ggml/src/ggml-vulkan/vulkan-shaders/diag.comp
+index 249e6b1..1f14f30 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/diag.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/diag.comp
+@@ -23,6 +23,6 @@ void main() {
+         const float val = float(data_a[get_aoffset() + i13*p.nb03 + i12*p.nb02 + 0*p.nb01 + i10*p.nb00]);
+         data_d[get_doffset() + dst_idx(idx)] = D_TYPE(val);
+     } else {
+-        data_d[get_doffset() + dst_idx(idx)] = D_TYPE(0);
++        data_d[get_doffset() + dst_idx(idx)] = D_TYPE(0.0);
+     }
+ }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/tri.comp b/ggml/src/ggml-vulkan/vulkan-shaders/tri.comp
+index 9def5db..a2f2405 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/tri.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/tri.comp
+@@ -37,6 +37,6 @@ void main() {
+         const float val = float(data_a[get_aoffset() + src0_idx(idx)]);
+         data_d[get_doffset() + dst_idx(idx)] = D_TYPE(val);
+     } else {
+-        data_d[get_doffset() + dst_idx(idx)] = D_TYPE(0);
++        data_d[get_doffset() + dst_idx(idx)] = D_TYPE(0.0);
+     }
+ }
