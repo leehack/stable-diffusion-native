@@ -174,7 +174,8 @@ class StaticDestructorImportTest(unittest.TestCase):
             with patch.object(validate_artifacts, "BIN_ROOT", bin_root), \
                  patch.object(validate_artifacts, "HEADERS", []), \
                  patch.object(validate_artifacts, "api_symbols", return_value=[]), \
-                 patch.object(validate_artifacts, "exported_symbols", return_value=set()):
+                 patch.object(validate_artifacts, "exported_symbols", return_value=set()), \
+                 patch.object(validate_artifacts.metal_metallib, "validate_artifact"):
                 stage("ios-arm64", old)
                 problems = validate_artifacts.validate(TARGETS["ios-arm64"])
                 self.assertEqual(len(problems), 1)
@@ -262,12 +263,12 @@ class TargetsTest(unittest.TestCase):
 
     def test_metal_targets_must_configure_the_metal_guard(self):
         apple = TARGETS["ios-arm64"]
-        self.assertEqual([], wrapper_definition_problems(
-            apple, {"SD_DART_METAL=1", "SD_DART_GPU_BACKEND=1", "GGML_SHARED"}))
-        for definitions in ({"SD_DART_GPU_BACKEND=1"},
-                            {"SD_DART_METAL=0", "SD_DART_GPU_BACKEND=1"}):
-            self.assertEqual(["ios-arm64 configured stable-diffusion without SD_DART_METAL=1"],
-                             wrapper_definition_problems(apple, definitions))
+        definitions = {"SD_DART_METAL=1", "SD_DART_METAL_PRECOMPILED=1", "SD_DART_GPU_BACKEND=1", "GGML_SHARED"}
+        self.assertEqual([], wrapper_definition_problems(apple, definitions))
+        for required in ("SD_DART_METAL=1", "SD_DART_METAL_PRECOMPILED=1"):
+            for wrong in (set(), {required.replace("=1", "=0")}):
+                self.assertEqual([f"ios-arm64 configured stable-diffusion without {required}"],
+                                 wrapper_definition_problems(apple, definitions - {required} | wrong))
 
     def test_other_targets_must_leave_it_off(self):
         self.assertEqual([], wrapper_definition_problems(

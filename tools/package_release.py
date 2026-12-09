@@ -21,6 +21,7 @@ import tarfile
 from pathlib import Path
 
 import apple_xcframework
+import metal_metallib
 from build import BIN_ROOT, HEADERS, REPO_ROOT, TARGETS, UPSTREAM_DIR, upstream_info
 
 PACKAGE = "stable-diffusion-native"
@@ -82,6 +83,8 @@ def main() -> None:
             from vulkan_tri import validate_artifact
             validate_artifact(root / 'lib' / target.library, info.get('vulkanTriF16'))
         lib_dir = root / "lib"
+        if 'metal' in target.accelerators:
+            metal_metallib.validate_artifact(lib_dir / target.library, info.get('metalLibrary'))
         if target.os == "windows":
             from windows_runtime import read_bundle, require_bundle
             require_bundle(read_bundle(lib_dir), target.library, info, allow_vulkan="vulkan" in target.accelerators)

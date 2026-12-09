@@ -18,6 +18,7 @@ from pathlib import Path
 
 from build import ANDROID_PAGE_SIZE, BIN_ROOT, HEADERS, TARGETS, Target, llvm_tool
 from sd_api import api_symbols
+import metal_metallib
 import windows_runtime
 
 APPLE_SYSTEM_DEPENDENCIES = (
@@ -138,6 +139,12 @@ def validate(target: Target, *, dumpbin: str | None = None) -> list[str]:
         from vulkan_tri import validate_artifact
         try:
             validate_artifact(library, info.get('vulkanTriF16'))
+        except ValueError as error:
+            problems.append(str(error))
+
+    if 'metal' in target.accelerators:
+        try:
+            metal_metallib.validate_artifact(library, info.get('metalLibrary'))
         except ValueError as error:
             problems.append(str(error))
 

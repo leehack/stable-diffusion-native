@@ -37,6 +37,7 @@ ANDROID_PLATFORM = "android-28"
 ANDROID_ARM64_CPU_ARCH = "armv8.2-a+dotprod+fp16"
 ANDROID_PAGE_SIZE = 16384
 VULKAN_SHADER_PATCH = "ggml_vulkan_fp16_zero.patch"
+METAL_LIBRARY_PATCH = "ggml_metal_embedded_metallib.patch"
 
 COMMON_CMAKE_ARGS = [
     "-DCMAKE_BUILD_TYPE=Release",
@@ -191,6 +192,8 @@ def wrapper_definition_problems(target: Target, definitions: set[str]) -> list[s
         f"SD_DART_METAL={1 if 'metal' in target.accelerators else 0}",
         f"SD_DART_GPU_BACKEND={1 if set(target.accelerators) - {'cpu'} else 0}",
     }
+    if "metal" in target.accelerators:
+        expected.add("SD_DART_METAL_PRECOMPILED=1")
     return [f"{target.name} configured stable-diffusion without {definition}"
             for definition in sorted(expected - definitions)]
 
@@ -285,6 +288,14 @@ def build(target: Target, jobs: int) -> Path:
         vulkan_tri = build_record(work_dir)
         validate_artifact(out_dir / 'lib' / target.library, vulkan_tri)
 
+    metal_library = None
+    if 'metal' in target.accelerators:
+        if METAL_LIBRARY_PATCH not in applied_patches:
+            fail(f"{target.name} compiled Metal without patches/{METAL_LIBRARY_PATCH}")
+        from metal_metallib import build_record, validate_artifact
+        metal_library = build_record(work_dir)
+        validate_artifact(out_dir / 'lib' / target.library, metal_library)
+
     info = {
         "target": target.name,
         "os": target.os,
@@ -303,6 +314,8 @@ def build(target: Target, jobs: int) -> Path:
     }
     if vulkan_tri is not None:
         info['vulkanTriF16'] = vulkan_tri
+    if metal_library is not None:
+        info['metalLibrary'] = metal_library
     (out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n")
     print(f"built {target.name}: {out_dir / 'lib' / target.library}")
     return out_dir

@@ -74,7 +74,10 @@ class ReleaseWorkflowTest(unittest.TestCase):
         for path in ('tools/build.py', 'tools/validate_artifacts.py',
                      'tools/package_release.py', 'tools/prepared_release.py',
                      'tools/vulkan_tri.py', 'tools/runtime_archive.py',
-                     'tools/windows_runtime.py', 'tools/windows_load_smoke.c'):
+                     'tools/windows_runtime.py', 'tools/windows_load_smoke.c',
+                     'tools/metal_metallib.py', 'cmake/MetalPrecompiledLibrary.cmake',
+                     'patches/ggml_metal_embedded_metallib.patch', 'tools/apple/metal_floor_check.m',
+                     'tests/test_metal_metallib.py', '.github/workflows/metal_os_floor.yml'):
             with self.subTest(path=path):
                 self.assertTrue((ROOT / path).is_file())
                 self.assertIn('/' + path + ' @leehack', owners)
