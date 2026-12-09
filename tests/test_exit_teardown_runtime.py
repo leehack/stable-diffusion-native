@@ -59,6 +59,8 @@ DART_SCENARIOS = ("idle", "leaked", "killed-in-load", "killed-in-run", "exit-in-
                   "exit-in-free", "host-shutdown", "host-shutdown-load")
 # How long after telling a worker to free its context `exit-in-free` exits.
 DART_FREE_DELAYS_US = (0, 2000, 6000)
+# Widen the scheduling window between 'loading' and entry into native code.
+DART_LOAD_DELAYS_US = (0, 20_000, 50_000)
 COMPILER = os.environ.get("CXX") or shutil.which("c++")
 DART = shutil.which("dart")
 TWO_LIBRARIES = REPO_ROOT / "tests" / "native" / "exit_teardown_two_libraries_test.cpp"
@@ -353,7 +355,8 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
 
         def run(scenario: str, api: str, model: str, size: str,
                 attempt: int = 0) -> subprocess.CompletedProcess:
-            delay = DART_FREE_DELAYS_US[attempt % len(DART_FREE_DELAYS_US)]
+            delays = DART_LOAD_DELAYS_US if scenario == "killed-in-load" else DART_FREE_DELAYS_US
+            delay = delays[attempt % len(delays)]
             return subprocess.run(
                 [DART, str(DART_HARNESS), str(self.library), str(probe), model, scenario, api,
                  backend, size, str(delay)],
