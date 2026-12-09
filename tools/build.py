@@ -278,15 +278,18 @@ def build(target: Target, jobs: int) -> Path:
         shutil.copy2(header, out_dir / "include" / header.name)
 
     applied_patches = (work_dir / "sd_native_applied_patches.txt").read_text().splitlines()
-    vulkan_tri = None
+    vulkan_info = {}
     if 'vulkan' in target.accelerators:
         # Without it glslang can store garbage for a rejected triangle or
-        # diagonal element, and the byte guard below covers tri_f16 only.
+        # diagonal element.
         if VULKAN_SHADER_PATCH not in applied_patches:
             fail(f"{target.name} compiled its shaders without patches/{VULKAN_SHADER_PATCH}")
-        from vulkan_tri import build_record, validate_artifact
-        vulkan_tri = build_record(work_dir)
-        validate_artifact(out_dir / 'lib' / target.library, vulkan_tri)
+        from vulkan_tri import build_diag_record, build_record, validate_artifact, validate_diag_artifact
+        vulkan_info['vulkanTriF16'] = build_record(work_dir)
+        vulkan_info['vulkanDiagF16'] = build_diag_record(work_dir)
+        library = out_dir / 'lib' / target.library
+        validate_artifact(library, vulkan_info['vulkanTriF16'])
+        validate_diag_artifact(library, vulkan_info['vulkanDiagF16'])
 
     metal_library = None
     if 'metal' in target.accelerators:
@@ -301,6 +304,7 @@ def build(target: Target, jobs: int) -> Path:
         "os": target.os,
         "library": target.library,
         **windows_info,
+        **vulkan_info,
         "accelerators": list(target.accelerators),
         "upstream": upstream_info(),
         # upstream.patches is the retained patch inventory, including historical
@@ -312,8 +316,6 @@ def build(target: Target, jobs: int) -> Path:
         "cmakeArgs": [a for a in cmake_args if not a.startswith("-DCMAKE_SHARED_LINKER_FLAGS")],
         "exportedSymbols": api_symbols(*HEADERS),
     }
-    if vulkan_tri is not None:
-        info['vulkanTriF16'] = vulkan_tri
     if metal_library is not None:
         info['metalLibrary'] = metal_library
     (out_dir / "build-info.json").write_text(json.dumps(info, indent=2) + "\n")

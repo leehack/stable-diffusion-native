@@ -79,10 +79,11 @@ def main() -> None:
         if not root.is_dir():
             continue
         info = json.loads((root / "build-info.json").read_text())
-        if 'vulkan' in target.accelerators:
-            from vulkan_tri import validate_artifact
-            validate_artifact(root / 'lib' / target.library, info.get('vulkanTriF16'))
         lib_dir = root / "lib"
+        if 'vulkan' in target.accelerators:
+            from vulkan_tri import validate_artifact, validate_diag_artifact
+            validate_artifact(lib_dir / target.library, info.get('vulkanTriF16'))
+            validate_diag_artifact(lib_dir / target.library, info.get('vulkanDiagF16'))
         if 'metal' in target.accelerators:
             metal_metallib.validate_artifact(lib_dir / target.library, info.get('metalLibrary'))
         if target.os == "windows":

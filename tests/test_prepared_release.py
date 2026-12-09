@@ -56,13 +56,14 @@ class DistributionTest(unittest.TestCase):
             if target.os == "windows":
                 libraries = windows_libraries(vulkan=vulkan)
             if vulkan:
-                payload = (Path(__file__).parent / "fixtures/vulkan/tri_f16.spv").read_bytes()
-                build_info["vulkanTriF16"] = {
-                    "schemaVersion": 1, "sha256": hashlib.sha256(payload).hexdigest(),
-                    "spirv_hex": payload.hex(),
-                }
-                pe = libraries.get(target.library, b"")
-                libraries[target.library] = pe + bytes(-len(pe) % 4) + payload
+                for shader, key in (("tri_f16", "vulkanTriF16"), ("diag_f16", "vulkanDiagF16")):
+                    payload = (Path(__file__).parent / f"fixtures/vulkan/{shader}.spv").read_bytes()
+                    build_info[key] = {
+                        "schemaVersion": 1, "sha256": hashlib.sha256(payload).hexdigest(),
+                        "spirv_hex": payload.hex(),
+                    }
+                    pe = libraries.get(target.library, b"")
+                    libraries[target.library] = pe + bytes(-len(pe) % 4) + payload
         if target.os == "windows" and kind == "runtime":
             build_info.update(windows_metadata(libraries))
         if change_libraries:

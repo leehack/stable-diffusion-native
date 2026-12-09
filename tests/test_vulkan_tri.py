@@ -10,9 +10,16 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
-from vulkan_tri import GENERATED_MODULE, build_record, validate_artifact, validate_module, validate_artifact_bytes
+from vulkan_tri import (
+    DIAG_GENERATED_MODULE, GENERATED_MODULE, build_diag_record, build_record,
+    validate_artifact, validate_artifact_bytes, validate_diag_artifact,
+    validate_diag_artifact_bytes, validate_diag_module, validate_module,
+)
 
 FIXTURE = ROOT / 'tests/fixtures/vulkan/tri_f16.spv'
+DIAG_FIXTURE = FIXTURE.with_name('diag_f16.spv')
+DIAG_ZERO_LITERAL = 1856
+DIAG_ZERO_CONVERSION_SOURCE = 4188
 GGML = ROOT / 'third_party/stable-diffusion.cpp/ggml'
 TRI = 'src/ggml-vulkan/vulkan-shaders/tri.comp'
 
@@ -106,6 +113,70 @@ class VulkanTriangleTest(unittest.TestCase):
             validate_module(bytes(data))
         with self.assertRaisesRegex(ValueError, 'unrecognized'):
             validate_artifact_bytes(bytes(data), None, allow_legacy=True)
+
+
+class VulkanDiagTest(unittest.TestCase):
+    def setUp(self):
+        self.data = DIAG_FIXTURE.read_bytes()
+
+    def mutate_word(self, offset, value):
+        data = bytearray(self.data)
+        struct.pack_into('<I', data, offset, value)
+        return bytes(data)
+
+    def test_positive_zero_fixture(self):
+        validate_diag_module(self.data)
+
+    def test_nan_finite_nonzero_and_negative_zero_are_rejected(self):
+        for value in (0xffffc000, 0x3f800000, 0x80000000):
+            with self.subTest(value=hex(value)), self.assertRaisesRegex(ValueError, 'positive zero'):
+                validate_diag_module(self.mutate_word(DIAG_ZERO_LITERAL, value))
+
+    def test_missing_conversion_use_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'output branches'):
+            validate_diag_module(self.mutate_word(DIAG_ZERO_CONVERSION_SOURCE, 0))
+
+    def test_malformed_or_truncated_module_is_rejected(self):
+        for data in (b'', self.data[:20], self.data[:-4], b'bad!' + self.data[4:]):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                validate_diag_module(data)
+
+    def test_generated_module_must_be_at_configured_path_and_match_runtime(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'diag_f16.spv').write_bytes(self.data)
+            with self.assertRaisesRegex(ValueError, 'generated module is missing'):
+                build_diag_record(root)
+            generated = root / DIAG_GENERATED_MODULE
+            generated.parent.mkdir(parents=True)
+            generated.write_bytes(self.data)
+            record = build_diag_record(root)
+            library = root / 'runtime'
+            library.write_bytes(b'prefix' + self.data + b'suffix')
+            validate_diag_artifact(library, record)
+            record['sha256'] = '0' * 64
+            with self.assertRaisesRegex(ValueError, 'digest mismatch'):
+                validate_diag_artifact(library, record)
+
+    def test_legacy_verifies_unique_actual_module_and_rejects_bad_metadata(self):
+        validate_diag_artifact_bytes(self.data, None, allow_legacy=True)
+        nan = self.mutate_word(DIAG_ZERO_LITERAL, 0xffffc000)
+        for data in (b'none', nan, self.data * 2, self.data + nan):
+            with self.subTest(size=len(data)), self.assertRaises(ValueError):
+                validate_diag_artifact_bytes(data, None, allow_legacy=True)
+        for record in ({}, {'schemaVersion': 2},
+                       {'schemaVersion': 1, 'sha256': '0' * 64, 'spirv_hex': self.data.hex()}):
+            with self.subTest(record=record), self.assertRaises(ValueError):
+                validate_diag_artifact_bytes(self.data, record, allow_legacy=True)
+
+    def test_changed_layout_requires_review(self):
+        data = self.mutate_word(8, 0xabcdef)
+        with self.assertRaisesRegex(ValueError, 'unrecognized module layout'):
+            validate_diag_module(data)
+        with self.assertRaisesRegex(ValueError, 'unrecognized'):
+            validate_diag_artifact_bytes(data, None, allow_legacy=True)
+        with self.assertRaisesRegex(ValueError, 'unrecognized'):
+            validate_diag_artifact_bytes(self.data + data, None, allow_legacy=True)
 
 
 if __name__ == '__main__':
