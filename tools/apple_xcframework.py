@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import apple_privacy_manifest
+import metal_metallib
 from build import (
     APPLE_IOS_MIN,
     APPLE_MACOS_MIN,
@@ -301,7 +302,12 @@ def validate_slice(slice_: Slice, root: Path, entry: dict, expected_symbols: set
                         f"{plist.get(slice_.plist_min_key)!r}, binary minos is "
                         f"{slice_.min_version}")
 
+    image = binary.read_bytes()
     for arch in slice_.archs:
+        try:
+            metal_metallib.validate_macho_slice(image, arch=arch)
+        except ValueError as error:
+            problems.append(f"{where} {arch}: {error}")
         install_name = output(["otool", "-arch", arch, "-D", str(binary)]).splitlines()[-1]
         if install_name.strip() != slice_.install_name:
             problems.append(f"{where} {arch}: install name {install_name.strip()}")

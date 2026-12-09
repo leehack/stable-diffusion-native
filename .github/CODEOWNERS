@@ -4,6 +4,12 @@
 /tools/package_release.py @leehack
 /tools/prepared_release.py @leehack
 /tools/vulkan_tri.py @leehack
+/tools/metal_metallib.py @leehack
+/cmake/MetalPrecompiledLibrary.cmake @leehack
+/patches/ggml_metal_embedded_metallib.patch @leehack
+/tools/apple/metal_floor_check.m @leehack
+/tests/test_metal_metallib.py @leehack
+/.github/workflows/metal_os_floor.yml @leehack
 /tools/runtime_archive.py @leehack
 /tests/test_vulkan_tri*.py @leehack
 /patches/ggml_vulkan_fp16_zero.patch @leehack

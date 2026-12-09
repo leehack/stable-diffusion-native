@@ -110,9 +110,14 @@ jobs:
           path: bin/${{ matrix.target }}
           if-no-files-found: error
 
-  package:
+  metal-os-floor:
     if: ${{ !inputs.prepared_run_id }}
     needs: build
+    uses: ./.github/workflows/metal_os_floor.yml
+
+  package:
+    if: ${{ !inputs.prepared_run_id }}
+    needs: [build, metal-os-floor]
     # The SwiftPM XCFramework needs xcodebuild.
     runs-on: macos-latest
     steps:

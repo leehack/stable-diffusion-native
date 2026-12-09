@@ -322,6 +322,13 @@ jobs:
           SD_GRAPH_SPLIT_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"
           GGML_VK_VISIBLE_DEVICES: "0"
+      - name: Check the precompiled Metal library
+        if: matrix.first == 'macos-arm64'
+        run: >-
+          python3 -m unittest discover -s tests -p test_metal_metallib.py
+          -k ArtifactTest -k RuntimeTest -v
+        env:
+          SD_REQUIRE_RUNTIME: "1"
       - name: Check loader scratch memory
         # Metal needs a Mac: GitHub's macOS runners list no Metal device.
         if: matrix.first == 'macos-arm64'
@@ -344,6 +351,10 @@ jobs:
           name: bin-${{ matrix.third }}
           path: bin/${{ matrix.third }}
           if-no-files-found: error
+
+  metal-os-floor:
+    needs: build-apple
+    uses: ./.github/workflows/metal_os_floor.yml
 
   apple-xcframework:
     needs: [build, build-apple]

@@ -1,5 +1,5 @@
 name: Set up build toolchain
-description: Installs Python and, for Vulkan targets, the Vulkan build dependencies.
+description: Installs Python and the Metal or Vulkan toolchain for the target.
 inputs:
   target:
     required: true
@@ -9,6 +9,14 @@ runs:
     - uses: actions/setup-python@v5
       with:
         python-version: "3.12"
+    - name: Install Metal Toolchain
+      if: runner.os == 'macOS' && (startsWith(inputs.target, 'macos-') || startsWith(inputs.target, 'ios-'))
+      shell: bash
+      run: |
+        if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+          xcodebuild -downloadComponent MetalToolchain
+        fi
+        xcrun -sdk macosx metal --version
     - name: Install Linux Vulkan dependencies
       if: runner.os == 'Linux' && endsWith(inputs.target, '-vulkan')
       shell: bash

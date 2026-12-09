@@ -1,0 +1,68 @@
+name: Metal OS Floor
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-macos-arm64
+          path: artifact
+      - name: Load the embedded metallib on macOS
+        run: |
+          clang -fobjc-arc -framework Foundation -framework Metal -I artifact/include \
+            tools/apple/metal_floor_check.m -o metal_floor_check
+          library="$PWD/artifact/lib/libstable-diffusion.dylib"
+          ./metal_floor_check "$library" --require-precompiled
+          ./metal_floor_check "$library" --bf16 --require-precompiled
+
+  ios-simulator:
+    # macOS 15 has the oldest iOS simulators available on the hosted runners.
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-ios-arm64-sim
+          path: artifact
+      - name: Load the embedded metallib on iOS
+        shell: bash
+        run: |
+          clang -target arm64-apple-ios16.4-simulator \
+            -isysroot "$(xcrun --sdk iphonesimulator --show-sdk-path)" \
+            -fobjc-arc -framework Foundation -framework Metal -I artifact/include \
+            tools/apple/metal_floor_check.m -o metal_floor_check
+          read -r runtime device_type < <(xcrun simctl list runtimes -j | python3 -c '
+          import json, sys
+          runtimes = [r for r in json.load(sys.stdin)["runtimes"]
+                      if r["isAvailable"] and r["platform"] == "iOS"
+                      and 17 <= int(r["version"].split(".")[0]) < 26]
+          if not runtimes:
+              sys.exit("no iOS 17–18 simulator runtime available")
+          oldest = min(runtimes, key=lambda r: [int(n) for n in r["version"].split(".")])
+          iphone = next(d for d in oldest["supportedDeviceTypes"] if d["productFamily"] == "iPhone")
+          print(oldest["identifier"], iphone["identifier"])')
+          simulator="$(xcrun simctl create metal-floor "$device_type" "$runtime")"
+          trap 'xcrun simctl delete "$simulator"' EXIT
+          xcrun simctl boot "$simulator"
+          xcrun simctl bootstatus "$simulator" -b > /dev/null
+          library="$PWD/artifact/lib/libstable-diffusion.dylib"
+          xcrun simctl spawn "$simulator" "$PWD/metal_floor_check" "$library" --require-precompiled
+          xcrun simctl spawn "$simulator" "$PWD/metal_floor_check" "$library" --bf16 --require-precompiled

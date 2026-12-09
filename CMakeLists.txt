@@ -131,6 +131,15 @@ if(allocator_selection STREQUAL "backport")
         sd_native_carry_patch(ggml_metal_apple_vm_allocate.patch TARGET ggml-metal ggml/src/ggml-metal/ggml-metal-device.m)
     endif()
 endif()
+if(TARGET ggml-metal)
+    sd_native_carry_patch(ggml_metal_embedded_metallib.patch TARGET ggml-metal ggml/src/ggml-metal/ggml-metal-device.m)
+    option(SD_NATIVE_EMBED_METALLIB "Embed precompiled Metal libraries" ON)
+    if(SD_NATIVE_EMBED_METALLIB)
+        include(cmake/MetalPrecompiledLibrary.cmake)
+        sd_native_configure_precompiled_metal()
+    endif()
+endif()
+
 # ggml compiles each Vulkan shader through its own generator command, which
 # names the submodule's file. A patched shader gets its own generator run on
 # the build-tree copy, and that output replaces upstream's in ggml-vulkan.

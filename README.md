@@ -433,11 +433,15 @@ stable-diffusion.cpp's own automatic fit works with:
   `free_bytes` sets `eager_load`, or keeps count of what it has loaded.
 - **No context and no model, but the first call initializes the devices.** It
   registers ggml's backends, as `sd_list_devices` does. On Vulkan that creates
-  the instance. On Metal it compiles the shader libraries: about 50 ms when
-  the system has them cached, 16 s on an M4 Max and 27 to 45 s in five runs
-  on GitHub's macOS runners when it had not. Make the first call on a thread
-  that may wait that long, never on a UI thread; it can also outlast the 15 s
-  that exit teardown waits for it. A later call takes about a microsecond.
+  the instance. Metal loads the embedded precompiled shaders on macOS 14 and
+  iOS 17 or later. macOS 13.3 and iOS 16.4 use the embedded shader source,
+  as do newer systems if Metal rejects the library or the GPU needs missing
+  BF16 kernels. Set `SD_DART_METAL_FORCE_SOURCE=1` before the first call to
+  exercise the source path. Keep the first call off the UI thread because
+  compiling the fallback can take several seconds. A later call takes about
+  a microsecond. GPU capability probes for the Metal tensor API can still
+  compile small shaders. The first model load can compile upstream's separate
+  INT8 library (59 ms measured on an iPhone 16 Pro).
 - **The default device ignores `SD_VK_DEVICE`.** Upstream uses the Vulkan
   device of that number for a context without a `backend`, and falls back
   when the device does not initialize, which a query cannot know without
@@ -623,6 +627,9 @@ python3 tools/validate_artifacts.py
 python3 tools/smoke_test.py macos-arm64 --expect-device MTL
 python3 tools/package_release.py --tag v0.1.0
 ```
+
+Apple builds need Xcode's Metal compiler. If `xcrun -sdk macosx metal --version`
+reports a missing toolchain, install it with `xcodebuild -downloadComponent MetalToolchain`.
 
 Linux Vulkan builds need `libvulkan-dev`, `glslc` and `spirv-headers`; Windows
 Vulkan builds need the LunarG Vulkan SDK. Android builds need the NDK (`ANDROID_NDK_HOME`, or the newest NDK under

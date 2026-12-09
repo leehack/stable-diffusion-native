@@ -284,6 +284,23 @@ class Fp8RuntimeTest(RuntimeTestCase):
             with self.subTest(device=device):
                 self.check_device(device)
 
+    def test_bf16_and_f16_match_f32_on_metal(self) -> None:
+        devices = [device for device in self.gpus() if device.startswith("MTL")]
+        if not devices:
+            self.skipTest("no Metal device")
+        for device in devices:
+            control = self.generate_control(device)
+            for dtype in ("F16", "BF16"):
+                with self.subTest(device=device, dtype=dtype):
+                    result, image = self.generate(dtype, device)
+                    self.assertEqual(0, result.returncode, result.stderr[-4000:])
+                    if dtype == "BF16" and not re.search(r"has bfloat\s+= true", result.stdout):
+                        if os.environ.get("SD_REQUIRE_METAL_GENERATION"):
+                            self.fail(f"BF16 capability missing on {device}:\n{result.stdout}")
+                        self.skipTest(f"{device} does not support BF16")
+                    self.assertGreaterEqual(len(set(image)), MIN_DISTINCT_BYTES)
+                    self.assert_matches(control, image, f"{dtype} image on {device} differs from F32")
+
     def test_auto_fit_plans_fp8_as_f16_on_metal(self) -> None:
         metal = [device for device in self.gpus() if device.startswith("MTL")]
         if not metal:
