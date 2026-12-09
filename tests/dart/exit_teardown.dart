@@ -172,6 +172,10 @@ void worker((SendPort, List<String>) arguments) {
   final scenario = runtimeArguments[3];
   final runtime = Runtime(runtimeArguments);
   events.send('loading');
+  if (scenario == 'killed-in-load') {
+    final delay = int.parse(runtimeArguments[7]);
+    if (delay > 0) sleep(Duration(microseconds: delay));
+  }
   final context = runtime.loadContext();
   events.send('loaded');
   if (scenario == 'host-shutdown' || scenario == 'host-shutdown-load') {
@@ -219,6 +223,8 @@ Future<void> main(List<String> arguments) async {
 
   final events = ReceivePort();
   final exited = ReceivePort();
+  final workerExited = Completer<void>();
+  exited.listen((_) => workerExited.complete());
   final isolate = await Isolate.spawn(worker, (
     events.sendPort,
     arguments,
@@ -246,10 +252,18 @@ Future<void> main(List<String> arguments) async {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     cExit(0);
   }
-  if (!scenario.startsWith('host-shutdown')) {
+  if (scenario == 'killed-in-load') {
+    // The worker sends 'loading' before it enters native code.
+    runtime.drainLog();
+    while (runtime.logSequence == 0 && !workerExited.isCompleted) {
+      await Future<void>.delayed(const Duration(milliseconds: 1));
+      runtime.drainLog();
+    }
+  }
+  if (!scenario.startsWith('host-shutdown') && !workerExited.isCompleted) {
     isolate.kill(priority: Isolate.immediate);
   }
-  await exited.first;
+  await workerExited.future;
   exited.close();
   logPoll.cancel();
   runtime.drainLog();
