@@ -166,16 +166,16 @@ def verify_dist(dist: Path, tag: str, source: str, digest: str, upstream: str) -
                               for name, member in libraries.items() if name.lower().endswith(".dll")}
                     require_bundle(images, target.library, info, allow_vulkan="vulkan" in target.accelerators)
                 if 'vulkan' in target.accelerators:
-                    from vulkan_tri import validate_artifact_bytes
+                    from vulkan_tri import validate_artifact_bytes, validate_diag_artifact_bytes
                     library = libraries.get(target.library)
                     require(library is not None, 'missing or ambiguous Vulkan runtime library')
-                    # Legacy build-info lacks the auxiliary captured-module
-                    # field. Its actual bytes pass the identical layout/flow
-                    # proof; a present but malformed field is never legacy.
-                    allow_legacy = 'vulkanTriF16' not in info
-                    validate_artifact_bytes(archive.extractfile(library).read(),
-                                            info.get('vulkanTriF16'),
-                                            allow_legacy=allow_legacy)
+                    library_bytes = archive.extractfile(library).read()
+                    # A missing legacy field still requires the same byte
+                    # proof. A present but malformed field is never legacy.
+                    validate_artifact_bytes(library_bytes, info.get('vulkanTriF16'),
+                                            allow_legacy='vulkanTriF16' not in info)
+                    validate_diag_artifact_bytes(library_bytes, info.get('vulkanDiagF16'),
+                                                 allow_legacy='vulkanDiagF16' not in info)
     require(seen == set(expected), "manifest is missing release targets")
     require({p.name for p in files} == set(sums) | {"manifest.json", "SHA256SUMS"},
             "distribution has extra or missing files")

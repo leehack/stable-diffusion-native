@@ -21,6 +21,7 @@ import test_prepared_release as prepared_tests
 from test_windows_runtime import TOOLSET, windows_libraries, windows_metadata
 
 FIXTURE = ROOT / 'tests/fixtures/vulkan/tri_f16.spv'
+DIAG_FIXTURE = FIXTURE.with_name('diag_f16.spv')
 TARGET = build.TARGETS['windows-x64-vulkan']
 
 
@@ -34,8 +35,16 @@ def bad_module():
     return bytes(data)
 
 
-def dll_with_shader(shader, primary):
-    return primary + bytes(-len(primary) % 4) + shader
+def bad_diag_module():
+    data = bytearray(DIAG_FIXTURE.read_bytes())
+    struct.pack_into('<I', data, 1856, 0xffffc000)
+    return bytes(data)
+
+
+def dll_with_shader(shader, primary, diag=None):
+    if diag is None:
+        diag = DIAG_FIXTURE.read_bytes()
+    return primary + bytes(-len(primary) % 4) + shader + bytes(-len(shader) % 4) + diag
 
 
 class VulkanEntryPointTest(unittest.TestCase):
@@ -59,14 +68,16 @@ class VulkanEntryPointTest(unittest.TestCase):
         (self.target / 'symbols').mkdir()
         shutil.copy2(self.library, self.target / 'symbols' / TARGET.library)
         self.info = {'target': TARGET.name, 'upstream': {}, 'accelerators': ['cpu', 'vulkan'],
-                     'vulkanTriF16': module_record(FIXTURE.read_bytes()), **windows_metadata(self.libraries)}
+                     'vulkanTriF16': module_record(FIXTURE.read_bytes()),
+                     'vulkanDiagF16': module_record(DIAG_FIXTURE.read_bytes()),
+                     **windows_metadata(self.libraries)}
         signatures = patch('windows_runtime.microsoft_signature_errors', return_value=[])
         signatures.start()
         self.addCleanup(signatures.stop)
         self.write_info()
 
-    def write_library(self, shader):
-        self.library.write_bytes(dll_with_shader(shader, self.libraries[TARGET.library]))
+    def write_library(self, shader, diag=None):
+        self.library.write_bytes(dll_with_shader(shader, self.libraries[TARGET.library], diag))
 
     def write_info(self):
         (self.target / 'build-info.json').write_text(json.dumps(self.info))
@@ -92,6 +103,22 @@ class VulkanEntryPointTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'positive zero'):
             self.package()
 
+    def test_package_requires_diag_metadata_and_correct_actual_bytes(self):
+        self.package()
+        record = self.info.pop('vulkanDiagF16')
+        self.write_info()
+        with self.assertRaisesRegex(ValueError, 'diag_f16: .*provenance'):
+            self.package()
+        self.info['vulkanDiagF16'] = module_record(bad_diag_module())
+        self.write_info()
+        with self.assertRaisesRegex(ValueError, 'diag_f16: .*differs'):
+            self.package()
+        self.info['vulkanDiagF16'] = record
+        self.write_info()
+        self.write_library(FIXTURE.read_bytes(), bad_diag_module())
+        with self.assertRaisesRegex(ValueError, 'diag_f16: .*positive zero'):
+            self.package()
+
     def test_archive_writer_rejects_path_aliases(self):
         with self.assertRaisesRegex(ValueError, 'noncanonical'):
             package_release.write_archive(self.root / 'alias.tar.gz', {
@@ -110,6 +137,20 @@ class VulkanEntryPointTest(unittest.TestCase):
             self.write_info()
             self.assertTrue(any('provenance' in e for e in validate_artifacts.validate(TARGET)))
 
+    def test_artifact_validator_requires_diag_metadata_and_correct_actual_bytes(self):
+        with patch.object(validate_artifacts, 'BIN_ROOT', self.bin), \
+             patch.object(validate_artifacts, 'HEADERS', []):
+            self.assertEqual(validate_artifacts.validate(TARGET), [])
+            self.write_library(FIXTURE.read_bytes(), bad_diag_module())
+            self.assertRegex('\n'.join(validate_artifacts.validate(TARGET)), 'diag_f16: .*positive zero')
+            self.write_library(FIXTURE.read_bytes())
+            del self.info['vulkanDiagF16']
+            self.write_info()
+            self.assertRegex('\n'.join(validate_artifacts.validate(TARGET)), 'diag_f16: .*provenance')
+            self.info['vulkanDiagF16'] = module_record(bad_diag_module())
+            self.write_info()
+            self.assertRegex('\n'.join(validate_artifacts.validate(TARGET)), 'diag_f16: .*differs')
+
     def test_real_build_rejects_bad_generated_module(self):
         build_root = self.root / 'build'
         source = self.root / 'source.dll'
@@ -117,6 +158,8 @@ class VulkanEntryPointTest(unittest.TestCase):
         generated = build_root / TARGET.name / GENERATED_MODULE
         generated.parent.mkdir(parents=True)
         generated.write_bytes(FIXTURE.read_bytes())
+        diag = generated.with_name('diag_f16.spv')
+        diag.write_bytes(DIAG_FIXTURE.read_bytes())
         (build_root / TARGET.name / 'sd_native_msvc_toolset.txt').write_text(TOOLSET)
         applied = build_root / TARGET.name / 'sd_native_applied_patches.txt'
         applied.write_text(f'pickle_line_span.patch\n{build.VULKAN_SHADER_PATCH}\n')
@@ -129,6 +172,17 @@ class VulkanEntryPointTest(unittest.TestCase):
              patch.dict('os.environ', {'VCToolsRedistDir': str(self.redist)}), \
              patch.object(build, 'upstream_info', return_value={}):
             build.build(TARGET, 1)
+            info = json.loads((self.target / 'build-info.json').read_text())
+            self.assertEqual(info['vulkanDiagF16'], module_record(DIAG_FIXTURE.read_bytes()))
+            diag.write_bytes(bad_diag_module())
+            with self.assertRaisesRegex(ValueError, 'diag_f16: .*positive zero'):
+                build.build(TARGET, 1)
+            diag.write_bytes(DIAG_FIXTURE.read_bytes())
+            source.write_bytes(dll_with_shader(FIXTURE.read_bytes(),
+                                               self.libraries[TARGET.library], bad_diag_module()))
+            with self.assertRaisesRegex(ValueError, 'diag_f16: .*positive zero'):
+                build.build(TARGET, 1)
+            source.write_bytes(dll_with_shader(FIXTURE.read_bytes(), self.libraries[TARGET.library]))
             generated.write_bytes(bad_module())
             with self.assertRaisesRegex(ValueError, 'positive zero'):
                 build.build(TARGET, 1)
@@ -169,6 +223,28 @@ class VulkanReplayTest(unittest.TestCase):
         self.rewrite(lambda info, contents: contents.update({'lib/' + TARGET.library: bad_dll}))
         with self.assertRaisesRegex(ValueError, 'positive zero'):
             self.verify()
+
+    def test_replay_rejects_nan_diag_bytes_with_or_without_metadata(self):
+        self.verify()
+        dll = dll_with_shader(FIXTURE.read_bytes(), windows_libraries(vulkan=True)[TARGET.library],
+                              bad_diag_module())
+        self.rewrite(lambda info, contents: contents.update({'lib/' + TARGET.library: dll}))
+        with self.assertRaisesRegex(ValueError, 'diag_f16: .*positive zero'):
+            self.verify()
+        self.rewrite(lambda info, contents: info.pop('vulkanDiagF16'))
+        with self.assertRaisesRegex(ValueError, 'diag_f16: .*positive zero'):
+            self.verify()
+        dll = dll_with_shader(FIXTURE.read_bytes(), windows_libraries(vulkan=True)[TARGET.library])
+        self.rewrite(lambda info, contents: contents.update({'lib/' + TARGET.library: dll}))
+        self.verify()
+
+    def test_replay_rejects_present_bad_diag_metadata(self):
+        for label, bad in (('null', None), ('missing fields', {}), ('unknown schema', {'schemaVersion': 2}),
+                           ('byte mismatch', module_record(bad_diag_module()))):
+            with self.subTest(metadata=label):
+                self.rewrite(lambda info, contents: info.update(vulkanDiagF16=bad))
+                with self.assertRaisesRegex(ValueError, 'diag_f16: .*(provenance|differs)'):
+                    self.verify()
 
     def test_canonical_directory_entries_remain_supported(self):
         artifact = next(a for a in self.manifest['artifacts']

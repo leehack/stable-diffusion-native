@@ -201,7 +201,22 @@ Future<void> main(List<String> arguments) async {
   final lossless = arguments.length > 7 && arguments[7] == 'lossless';
 
   final messages = ReceivePort();
-  final inbox = StreamIterator<Object?>(messages);
+  final started = Completer<void>();
+  final ownerPort = Completer<SendPort>();
+  final ownerStats = Completer<(int, int)>();
+  var workerReported = false;
+  messages.listen((message) {
+    switch (message) {
+      case 'reporting':
+        started.complete();
+      case 'reported':
+        workerReported = true;
+      case final SendPort port:
+        ownerPort.complete(port);
+      case (final int seen, final int missed):
+        ownerStats.complete((seen, missed));
+    }
+  });
   Isolate? ownerIsolate;
   SendPort? ownerCommands;
   if (ownerLayout == 'main') {
@@ -213,8 +228,7 @@ Future<void> main(List<String> arguments) async {
       design,
       lossless,
     ));
-    await inbox.moveNext();
-    ownerCommands = inbox.current as SendPort;
+    ownerCommands = await ownerPort.future;
   }
   for (var i = 0; i < allocatingIsolates; i++) {
     await Isolate.spawn(allocate, i);
@@ -225,17 +239,16 @@ Future<void> main(List<String> arguments) async {
     reportMs,
     gapUs,
   ));
-  await inbox.moveNext();
+  await started.future;
 
   await Future<void>.delayed(dieAfter);
   var (seen, missed) = (progressSeen, progressMissed);
   if (ownerCommands != null) {
     ownerCommands.send(null);
-    await inbox.moveNext();
-    if (inbox.current == 'reported') {
-      fail(3, 'the native call returned before the owner died');
-    }
-    (seen, missed) = inbox.current as (int, int);
+    (seen, missed) = await ownerStats.future;
+  }
+  if (workerReported) {
+    fail(3, 'the native call returned before the owner died');
   }
   if (seen == 0) {
     fail(5, 'the owner saw no progress');
@@ -246,6 +259,7 @@ Future<void> main(List<String> arguments) async {
     ownerIsolate.kill(priority: Isolate.immediate);
     await exited.first;
   }
+  messages.close();
   stderr.writeln('stress: dying after $seen reports read, $missed missed');
   throw StateError('stress: unhandled error');
 }

@@ -136,11 +136,13 @@ def validate(target: Target, *, dumpbin: str | None = None) -> list[str]:
         problems.append(f"build-info target is {info.get('target')!r}")
 
     if 'vulkan' in target.accelerators:
-        from vulkan_tri import validate_artifact
-        try:
-            validate_artifact(library, info.get('vulkanTriF16'))
-        except ValueError as error:
-            problems.append(str(error))
+        from vulkan_tri import validate_artifact, validate_diag_artifact
+        for validate_shader, key in ((validate_artifact, 'vulkanTriF16'),
+                                     (validate_diag_artifact, 'vulkanDiagF16')):
+            try:
+                validate_shader(library, info.get(key))
+            except ValueError as error:
+                problems.append(str(error))
 
     if 'metal' in target.accelerators:
         try:

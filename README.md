@@ -53,11 +53,11 @@ Windows archives ship the [app-local Visual C++ runtime](docs/windows_vc_runtime
 beside `stable-diffusion.dll`. Keep the bundled DLLs together when deploying.
 The original v0.4.0 archives still require the x64 Visual C++ Redistributable.
 
-Affected GLSL compilers can compile `tri_f16`'s integer zero constructor to
-NaN. Vulkan builds, packaging and prepared-artifact replay fail unless the
-actual embedded triangle module has a recognized layout and its rejected
-branch stores positive zero. This validates the exact artifact; the upstream
-source and compiler remain unchanged. See [the shader guard](docs/vulkan_tri_guard.md).
+Affected GLSL compilers can turn the integer zero constructor in `tri_f16` and
+`diag_f16` into NaN. A carried patch uses a float zero, and Vulkan builds,
+artifact validation, packaging and prepared-artifact replay verify that both
+embedded shaders have reviewed layouts and store positive zero outside the
+triangle or diagonal. See [the shader guard](docs/vulkan_tri_guard.md).
 
 Android GPU backends are not shipped. On tested devices, Vulkan crashed in
 the Adreno 750 driver's shader compiler and on a null `vkGetBufferDeviceAddress`
