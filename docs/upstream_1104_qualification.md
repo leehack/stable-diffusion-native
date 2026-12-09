@@ -101,7 +101,29 @@ or upstream. Stand-ins and packaging fixtures are local proof only.
 | Apple XCFramework floors; #11 `bc8c1c2` | macOS13.3/iOS16.4; plist floors from LC_BUILD_VERSION; all slices/SwiftPM/signing pending. |
 | Apple privacy; #13 `68b29da` | Timestamp reasons and correct resource location; fixture audit retained; every candidate slice/architecture needs actual imports audit. Never guess categories. |
 | Vulkan triangle guard; #40 `e6dceba8` | Preserve strict 6352/6388-byte layouts, positive-zero dataflow, unique actual module, SHA/bytes capture, archive recheck and strict names. Candidate module unqualified; no fingerprint refresh. |
-| Linux producer; #36/#37 | Ubuntu24.04 unchanged, LoRA MAD≤0.5. Ubuntu26.04 x64 ~1.37 cause unresolved; software Vulkan/arm64 cannot clear it. |
+| Linux producer; #36/[#37](https://github.com/leehack/stable-diffusion-native/issues/37) | Keep Ubuntu 24.04 and LoRA MAD ≤ 0.5. See the lavapipe qualification below. |
+
+### Ubuntu 26.04 lavapipe LoRA qualification
+
+At master-1104 (ggml `eeda9ec4`), Mesa 26.2.4 lavapipe's
+`KHR_coopmat` matmul path failed 12 LoRA rows at MAD 1.447–1.453.
+All 12 passed with `GGML_VK_DISABLE_COOPMAT=1`. The Ubuntu 24.04-built
+library reproduced the same failures and MADs on Ubuntu 26.04, ruling out
+GCC 15 and glslc 2026.1 as necessary to reproduce the failures.
+
+The pinned ggml `MUL_MAT` suite independently failed 18 small shapes with
+cooperative matrices enabled on lavapipe. Disabling them cleared those
+failures in the cases run before timeout. On an NVIDIA L4 (driver 580.196.7)
+with `KHR_coopmat` active, all 12 LoRA rows and all 2,592 `MUL_MAT`
+cases passed. Coopmat2 and newer glslc on hardware were not tested to
+completion.
+
+Before moving the lavapipe lane to Ubuntu 26.04, set
+`GGML_VK_DISABLE_COOPMAT=1` on its steps in
+[`.github/workflows/validate.yml`](https://github.com/leehack/stable-diffusion-native/blob/main/.github/workflows/validate.yml)
+with a one-line reason, record a hardware control, and update
+[`tests/test_release_workflow.py`](https://github.com/leehack/stable-diffusion-native/blob/main/tests/test_release_workflow.py)
+in the same PR. Keep the Ubuntu 24.04 pin until then.
 
 ## Local receipts and limits
 
