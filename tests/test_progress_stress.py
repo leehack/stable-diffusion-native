@@ -42,6 +42,7 @@ DART = shutil.which("dart")
 DESIGNS = ("poll", "raw", "locked")
 OWNERS = ("main", "background", "killed")
 REPORT_MS = 1500
+CONTROL_REPORT_MS = 10000
 DIE_AFTER_MS = 600
 # A report gap at which a 1 ms poller must lose nothing, while the reports of
 # one run still go around the library's ring several times.
@@ -66,11 +67,12 @@ def build_library(directory: Path) -> Path:
 
 
 def run_once(library: Path, design: str, owner: str, allocating: int, gap_us: int,
-             sample: Path | None = None, lossless: bool = False) -> str:
+             sample: Path | None = None, lossless: bool = False, *,
+             report_ms: int = REPORT_MS, die_after_ms: int = DIE_AFTER_MS) -> str:
     """Returns `clean`, `abort`, `hang` or `exit <code>: <last stderr line>`."""
     process = subprocess.Popen(
-        [DART, str(HARNESS), str(library), design, owner, str(REPORT_MS), str(gap_us),
-         str(DIE_AFTER_MS), str(allocating), *(["lossless"] if lossless else [])],
+        [DART, str(HARNESS), str(library), design, owner, str(report_ms), str(gap_us),
+         str(die_after_ms), str(allocating), *(["lossless"] if lossless else [])],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace",
         start_new_session=True)
     try:
@@ -92,11 +94,13 @@ def run_once(library: Path, design: str, owner: str, allocating: int, gap_us: in
 
 def run_configuration(library: Path, design: str, owner: str, allocating: int,
                       gap_us: int, runs: int, sample: Path | None = None,
-                      lossless: bool = False) -> collections.Counter:
+                      lossless: bool = False, *, report_ms: int = REPORT_MS,
+                      die_after_ms: int = DIE_AFTER_MS) -> collections.Counter:
     outcomes: collections.Counter = collections.Counter()
     for _ in range(runs):
         outcome = run_once(library, design, owner, allocating, gap_us,
-                           None if outcomes["hang"] else sample, lossless)
+                           None if outcomes["hang"] else sample, lossless,
+                           report_ms=report_ms, die_after_ms=die_after_ms)
         outcomes[outcome] += 1
     return outcomes
 
@@ -161,10 +165,16 @@ class ProgressStressTest(unittest.TestCase):
         result = run_images(self.library, "latest", 3, 4, 20000)
         self.assertEqual(6, result.returncode, result.stdout + result.stderr)
 
+    def test_main_owner_detects_early_native_return(self) -> None:
+        outcome = run_once(self.library, "raw", "main", allocating=0, gap_us=0,
+                           report_ms=100, die_after_ms=600)
+        self.assertEqual("exit 3: stress: the native call returned before the owner died",
+                         outcome)
+
     def test_harness_sees_a_dart_callback_abort(self) -> None:
         # Without this the test above could pass by not exercising shutdown.
         outcomes = run_configuration(self.library, "raw", "main", allocating=0,
-                                     gap_us=0, runs=self.runs)
+                                     gap_us=0, runs=self.runs, report_ms=CONTROL_REPORT_MS)
         self.assertGreater(outcomes["abort"], 0, dict(outcomes))
         self.assertNotIn("clean", outcomes)
 
