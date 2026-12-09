@@ -301,38 +301,59 @@ class Fp8RuntimeTest(RuntimeTestCase):
                     self.assertGreaterEqual(len(set(image)), MIN_DISTINCT_BYTES)
                     self.assert_matches(control, image, f"{dtype} image on {device} differs from F32")
 
-    def test_auto_fit_plans_fp8_as_f16_on_metal(self) -> None:
-        metal = [device for device in self.gpus() if device.startswith("MTL")]
-        if not metal:
-            self.skipTest(f"no Metal device in {self.devices}")
+    def padded_dit_sizes(self, device: str) -> dict[str, int]:
         planned = {}
         for dtype in ("F16", *FP8_TYPES):
             padded = Path(self.directory.name) / f"padded-{dtype.lower()}.safetensors"
             write_padded(self.models[dtype], padded)
-            result = subprocess.run([str(self.probe), "plan", str(padded), metal[0]],
+            result = subprocess.run([str(self.probe), "plan", str(padded), device],
                                     capture_output=True, text=True, timeout=600)
-            self.assertEqual(0, result.returncode, f"{dtype} on {metal[0]}:\n{result.stderr[-4000:]}")
+            self.assertEqual(0, result.returncode, f"{dtype} on {device}:\n{result.stdout}\n{result.stderr}")
             match = re.search(r"DiT +params +(\d+) MiB", result.stdout)
             self.assertIsNotNone(match, f"no auto-fit plan for {dtype}:\n{result.stdout[-4000:]}")
             planned[dtype] = int(match.group(1))
         self.assertGreaterEqual(planned["F16"], 16)
+        return planned
+
+    def test_auto_fit_plans_fp8_as_f16_on_metal(self) -> None:
+        metal = [device for device in self.gpus() if device.startswith("MTL")]
+        if not metal:
+            self.skipTest(f"no Metal device in {self.devices}")
+        planned = self.padded_dit_sizes(metal[0])
         self.assertEqual({dtype: planned["F16"] for dtype in planned}, planned,
                          "auto-fit plans FP8 weights below the F16 size Metal loads them at")
+
+    def test_auto_fit_keeps_non_lookup_fp8_at_one_byte_without_metal(self) -> None:
+        if any(device.startswith("MTL") for device in self.devices):
+            self.skipTest("Metal device present")
+        for device in self.devices:
+            with self.subTest(device=device):
+                planned = self.padded_dit_sizes(device)
+                for dtype in FP8_TYPES:
+                    with self.subTest(dtype=dtype):
+                        self.assertGreaterEqual(planned[dtype], 8, planned)
+                        self.assertLessEqual(planned[dtype], planned["F16"] // 2 + 1, planned)
 
     def text_encoder_sizes(self, model: Path, device: str) -> tuple[int, float]:
         result = subprocess.run([str(self.probe), "plan", str(model), device],
                                 capture_output=True, text=True, timeout=600)
         self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
-        plan = re.search(r"Conditioner +params +(\d+) MiB", result.stdout)
-        allocation = re.search(r"text_encoders ([\d.]+)MB\(VRAM\)", result.stdout)
+        plan = re.search(r"Conditioner +params +(\d+) MiB, [^\n]+ -> compute \S+, params (\S+)",
+                         result.stdout)
+        allocation = re.search(r"text_encoders ([\d.]+)MB\((RAM|VRAM)\)", result.stdout)
         self.assertIsNotNone(plan, f"no auto-fit plan:\n{result.stdout}")
-        self.assertIsNotNone(allocation, f"no text encoder allocation on Metal:\n{result.stdout}")
+        self.assertIsNotNone(allocation, f"no text encoder allocation:\n{result.stdout}")
+        if device.startswith("MTL"):
+            location = "VRAM"
+        elif device == "CPU":
+            location = "RAM"
+        else:
+            location = "RAM" if plan.group(2) == "cpu" else "VRAM"
+        self.assertEqual(location, allocation.group(2), result.stdout)
         return int(plan.group(1)), float(allocation.group(1))
 
     def test_auto_fit_plans_the_loaded_text_encoder_size(self) -> None:
-        metal = [device for device in self.gpus() if device.startswith("MTL")]
-        if not metal:
-            self.skipTest(f"no Metal device in {self.devices}")
+        bytes_per_duplicate = 2 if any(device.startswith("MTL") for device in self.devices) else 1
         work = Path(self.directory.name)
         source = work / "wide.safetensors"
         # Auto-fit rounds to whole MiB. Widen T5 so the lookup table dominates.
@@ -340,7 +361,7 @@ class Fp8RuntimeTest(RuntimeTestCase):
                        check=True, timeout=600, capture_output=True)
         models = {dtype: work / f"wide-{dtype.lower()}.safetensors" for dtype in WEIGHT_TYPES}
         write_weight_copies(source, models)
-        for device in metal:
+        for device in self.devices:
             for dtype, model in models.items():
                 with self.subTest(device=device, dtype=dtype):
                     planned, loaded = self.text_encoder_sizes(model, device)
@@ -363,7 +384,7 @@ class Fp8RuntimeTest(RuntimeTestCase):
                     write_safetensors(with_duplicate, header, blobs)
                     duplicate_plan, duplicate_loaded = self.text_encoder_sizes(with_duplicate, device)
                     self.assertEqual(loaded, duplicate_loaded)
-                    duplicate_mib = (2 * math.prod(header[shared]["shape"]) + 64) / 1024**2
+                    duplicate_mib = (bytes_per_duplicate * math.prod(header[shared]["shape"]) + 64) / 1024**2
                     self.assertIn(duplicate_plan - planned, (math.floor(duplicate_mib), math.ceil(duplicate_mib)),
                                   f"unused T5 table increased the plan from {planned} to {duplicate_plan} MiB")
 
