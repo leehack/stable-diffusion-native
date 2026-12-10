@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,6 +45,23 @@ def thin(sections: dict[bytes, bytes], cpu: str = "arm64", sdk: int = 25) -> byt
 
 
 class MetalMetallibUnitTest(unittest.TestCase):
+    def test_section_span(self) -> None:
+        payload = metallib(metal.DEFAULT_KERNELS) + bytes(5)
+        arm = thin({metal.DEFAULT_SECTION: payload})
+        intel = thin({metal.DEFAULT_SECTION: metallib(metal.DEFAULT_KERNELS[:1])}, cpu="x86_64")
+        start = struct.calcsize(">12I")
+        fat = (struct.pack(">12I", 0xCAFEBABE, 2,
+                           metal.CPU_TYPES["x86_64"], 0, start, len(intel), 0,
+                           metal.CPU_TYPES["arm64"], 0, start + len(intel), len(arm), 0)
+               + intel + arm)
+        for name, binary, arch in (("thin", arm, None), ("universal", fat, "arm64")):
+            with self.subTest(name=name):
+                offset, length = metal.section_span(binary, metal.DEFAULT_SECTION, arch=arch)
+                self.assertEqual((binary.index(payload), len(payload)), (offset, length))
+                self.assertEqual(payload, binary[offset:offset + length])
+                with self.assertRaisesRegex(ValueError, "missing __sd_metal_tens section"):
+                    metal.section_span(binary, metal.TENSOR_SECTION, arch=arch)
+
     def test_thin_and_universal(self) -> None:
         sections = {metal.DEFAULT_SECTION: metallib(metal.DEFAULT_KERNELS) + bytes(5)}
         arm = thin({**sections, metal.TENSOR_SECTION: metallib(metal.TENSOR_KERNELS)}, sdk=26)
@@ -134,24 +152,40 @@ class MetalMetallibRuntimeTest(unittest.TestCase):
                         "-I", str(build.HEADER.parent), "-I", str(build.WRAPPER_HEADER.parent),
                         str(ROOT / "tools/apple/metal_floor_check.m"), "-o", str(cls.probe)], check=True)
 
-    def probe_library(self, *, force_source: bool) -> str:
-        args = [str(self.probe), str(LIBRARY)]
+    def _mutated_library(self, transform: Callable[[bytes], bytes]) -> Path:
+        work = self.enterContext(tempfile.TemporaryDirectory())
+        copy = Path(work) / LIBRARY.name
+        data = LIBRARY.read_bytes()
+        offset, length = metal.section_span(data, metal.DEFAULT_SECTION, arch="arm64")
+        payload = transform(data[offset:offset + length])
+        self.assertEqual(length, len(payload))
+        copy.write_bytes(data[:offset] + payload + data[offset + length:])
+        subprocess.run(["codesign", "--force", "--sign", "-", str(copy)],
+                       check=True, capture_output=True)
+        return copy
+
+    def probe_library(self, library: Path = LIBRARY, *, bf16: bool = False,
+                      require_precompiled: bool = False, force_source: bool = False,
+                      expected_returncode: int = 0) -> str:
+        args = [str(self.probe), str(library)]
+        if bf16:
+            args.append("--bf16")
+        if require_precompiled:
+            args.append("--require-precompiled")
         env = dict(os.environ, MTL_SHADER_CACHE_SIZE="0")
         env.pop("SD_DART_METAL_FORCE_SOURCE", None)
         if force_source:
             env["SD_DART_METAL_FORCE_SOURCE"] = "1"
-        else:
-            args += ["--require-precompiled"]
         result = subprocess.run(args, env=env, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, timeout=120)
         if result.returncode == 3 and not os.environ.get("SD_REQUIRE_METAL_GENERATION"):
             self.skipTest(result.stdout.strip())
-        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertEqual(expected_returncode, result.returncode, result.stdout)
         print(result.stdout.splitlines()[0], flush=True)
         return result.stdout
 
     def test_precompiled_skips_all_source_libraries(self) -> None:
-        log = self.probe_library(force_source=False)
+        log = self.probe_library(require_precompiled=True)
         self.assertIn("loaded precompiled embedded metallib in", log)
         self.assertNotIn("compiled '", log)
         if os.environ.get("SD_REQUIRE_METAL_GENERATION"):
@@ -162,3 +196,36 @@ class MetalMetallibRuntimeTest(unittest.TestCase):
         self.assertIn("SD_DART_METAL_FORCE_SOURCE set", log)
         self.assertIn("loaded 36 libraries from embedded data", log)
         self.assertNotIn("loaded precompiled embedded metallib in", log)
+
+    def _assert_source_fallback(self, library: Path, reason: str, *, bf16: bool = False) -> None:
+        log = self.probe_library(library, bf16=bf16)
+        self.assertIn("MTL0\t", log)
+        self.assertIn(reason, log)
+        self.assertIn("falling back to embedded source", log)
+        self.assertIn("loaded 36 libraries from embedded data", log)
+        self.assertNotIn("loaded precompiled embedded metallib in", log)
+
+        log = self.probe_library(library, bf16=bf16, require_precompiled=True, expected_returncode=1)
+        self.assertIn("Metal did not initialize from the precompiled library", log)
+
+    def test_corrupt_metallib_falls_back_to_embedded_source(self) -> None:
+        def replace_magic(payload: bytes) -> bytes:
+            self.assertEqual(b"MTLB", payload[:4])
+            return b"BAD!" + payload[4:]
+
+        library = self._mutated_library(replace_magic)
+        with self.assertRaisesRegex(ValueError, "bad MTLB magic"):
+            metal.validate_macho_slice(library.read_bytes(), arch="arm64")
+        self._assert_source_fallback(library, "failed to load embedded precompiled metallib")
+
+    def test_missing_bf16_kernel_falls_back_to_embedded_source(self) -> None:
+        def rename_kernel(payload: bytes) -> bytes:
+            name = b"kernel_cpy_bf16_f32\0"
+            self.assertIn(name, payload)
+            return payload.replace(name, b"kernel_cpy_bf16_f3x\0")
+
+        library = self._mutated_library(rename_kernel)
+        with self.assertRaisesRegex(ValueError, "lacks kernel_cpy_bf16_f32"):
+            metal.validate_macho_slice(library.read_bytes(), arch="arm64")
+        self._assert_source_fallback(
+            library, "precompiled metallib lacks BF16 kernels, falling back to embedded source", bf16=True)
