@@ -40,7 +40,7 @@ class MachSlice:
     cpu_type: int
     platform: int
     sdk_version: int
-    sections: dict[bytes, memoryview]
+    section_spans: dict[bytes, tuple[int, int]]
 
 
 def _unpack(layout: struct.Struct, data: memoryview, offset: int, limit: int) -> tuple:
@@ -49,7 +49,7 @@ def _unpack(layout: struct.Struct, data: memoryview, offset: int, limit: int) ->
     return layout.unpack_from(data, offset)
 
 
-def _thin_slice(data: memoryview) -> MachSlice:
+def _thin_slice(data: memoryview, slice_offset: int) -> MachSlice:
     if data[:4] != THIN_MAGIC:
         raise ValueError("Metal metallib: expected a 64-bit Mach-O slice")
     _, cpu_type, _, _, ncmds, command_bytes, _, _ = _unpack(MACH_HEADER, data, 0, len(data))
@@ -57,7 +57,7 @@ def _thin_slice(data: memoryview) -> MachSlice:
     end = cursor + command_bytes
     if end > len(data):
         raise ValueError("Metal metallib: truncated Mach-O load commands")
-    sections: dict[bytes, memoryview] = {}
+    section_spans: dict[bytes, tuple[int, int]] = {}
     build_version = None
     for _ in range(ncmds):
         command, size = _unpack(LOAD_COMMAND, data, cursor, end)
@@ -75,12 +75,12 @@ def _thin_slice(data: memoryview) -> MachSlice:
                     name = name.rstrip(b"\0")
                     if name not in (DEFAULT_SECTION, TENSOR_SECTION):
                         continue
-                    if name in sections or owner.rstrip(b"\0") != b"__DATA":
+                    if name in section_spans or owner.rstrip(b"\0") != b"__DATA":
                         raise ValueError(f"Metal metallib: invalid or duplicate {name.decode()} section")
                     if (align < 4 or begin % 16 or flags & 0xFF or begin < max(end, file_offset)
                             or begin + length > min(len(data), file_offset + file_size)):
                         raise ValueError(f"Metal metallib: invalid or truncated {name.decode()} section")
-                    sections[name] = data[begin:begin + length]
+                    section_spans[name] = (slice_offset + begin, length)
         elif command == LC_BUILD_VERSION:
             if build_version is not None:
                 raise ValueError("Metal metallib: duplicate Mach-O build version")
@@ -89,12 +89,13 @@ def _thin_slice(data: memoryview) -> MachSlice:
         cursor = limit
     if cursor != end or build_version is None:
         raise ValueError("Metal metallib: missing or malformed Mach-O build version")
-    return MachSlice(cpu_type, *build_version, sections)
+    return MachSlice(cpu_type, *build_version, section_spans)
 
 
 def _macho_slice(binary: bytes, arch: str | None) -> MachSlice:
     cpu_type = CPU_TYPES[arch] if arch is not None else None
     data = memoryview(binary)
+    slice_offset = 0
     fat_entry = FAT_ENTRIES.get(binary[:4])
     if fat_entry is not None:
         if arch is None:
@@ -109,14 +110,23 @@ def _macho_slice(binary: bytes, arch: str | None) -> MachSlice:
             if cpu == cpu_type:
                 if begin < table_end or begin + size > len(data):
                     raise ValueError(f"Metal metallib: truncated {arch} Mach-O slice")
-                matches.append(data[begin:begin + size])
+                matches.append((begin, size))
         if len(matches) != 1:
             raise ValueError(f"Metal metallib: missing or duplicate {arch} Mach-O slice")
-        data, = matches
-    result = _thin_slice(data)
+        (slice_offset, size), = matches
+        data = data[slice_offset:slice_offset + size]
+    result = _thin_slice(data, slice_offset)
     if result.cpu_type not in CPU_TYPES.values() or (cpu_type is not None and result.cpu_type != cpu_type):
         raise ValueError(f"Metal metallib: unexpected Mach-O architecture ({result.cpu_type:#x})")
     return result
+
+
+def section_span(binary: bytes, section: bytes, *, arch: str | None = None) -> tuple[int, int]:
+    """Return a Metal section's offset in the full binary and its length."""
+    image = _macho_slice(binary, arch)
+    if section not in image.section_spans:
+        raise ValueError(f"Metal metallib: missing {section.decode()} section")
+    return image.section_spans[section]
 
 
 def _payload(data: memoryview, section: bytes, kernels: tuple[bytes, ...]) -> bytes:
@@ -137,23 +147,27 @@ def _payload(data: memoryview, section: bytes, kernels: tuple[bytes, ...]) -> by
     return payload
 
 
-def _slice_payloads(image: MachSlice, expect_tensor: bool | None) -> dict[bytes, bytes]:
+def _slice_payloads(binary: bytes, image: MachSlice, expect_tensor: bool | None) -> dict[bytes, bytes]:
     if expect_tensor is None:
         expect_tensor = image.cpu_type == CPU_TYPES["arm64"] and image.sdk_version >> 16 >= 26
     required = {DEFAULT_SECTION: DEFAULT_KERNELS}
     if expect_tensor:
         required[TENSOR_SECTION] = TENSOR_KERNELS
     for section in required:
-        if section not in image.sections:
+        if section not in image.section_spans:
             raise ValueError(f"Metal metallib: missing {section.decode()} section")
-    if not expect_tensor and TENSOR_SECTION in image.sections:
+    if not expect_tensor and TENSOR_SECTION in image.section_spans:
         raise ValueError("Metal metallib: unexpected tensor section")
-    return {section: _payload(image.sections[section], section, kernels)
-            for section, kernels in required.items()}
+    data = memoryview(binary)
+    payloads = {}
+    for section, kernels in required.items():
+        offset, length = image.section_spans[section]
+        payloads[section] = _payload(data[offset:offset + length], section, kernels)
+    return payloads
 
 
 def validate_macho_slice(binary: bytes, *, arch: str, expect_tensor: bool | None = None) -> None:
-    _slice_payloads(_macho_slice(binary, arch), expect_tensor)
+    _slice_payloads(binary, _macho_slice(binary, arch), expect_tensor)
 
 
 def _provenance(kind: str, data: bytes | None) -> dict:
@@ -172,7 +186,7 @@ def build_record(build_root: Path) -> dict:
 
 def validate_artifact_bytes(binary: bytes, record: dict | None) -> None:
     image = _macho_slice(binary, None)
-    payloads = _slice_payloads(image, None)
+    payloads = _slice_payloads(binary, image, None)
     if not isinstance(record, dict) or type(record.get("schemaVersion")) is not int or record["schemaVersion"] != 1:
         raise ValueError("Metal metallib: missing or unsupported build provenance")
     if image.platform not in METAL_TARGETS:
