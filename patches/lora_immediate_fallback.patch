@@ -1,6 +1,6 @@
 --- a/src/pipeline/diffusion_engine.cpp
 +++ b/src/pipeline/diffusion_engine.cpp
-@@ -1015,26 +1015,64 @@
+@@ -1015,26 +1015,78 @@
      return config_->params.tae_preview_only && version != VERSION_SDXS_512_DS && version != VERSION_SDXS_09;
  }
  
@@ -23,6 +23,19 @@
 +    const bool supported = ggml_backend_supports_op(backend, ggml_add_inplace(ctx, weight, diff));
 +    ggml_free(ctx);
 +    return supported;
++}
++
++// The backends a module's weights can load on, as register_runner_params()
++// places them: only the diffusion model and the text encoder split across a
++// `&` list, and a list with a CPU device keeps every weight on its first.
++static std::vector<ggml_backend_t> weight_backends(SDBackendManager& backend_manager, SDBackendModule module) {
++    std::vector<ggml_backend_t> backends = backend_manager.runtime_backends(module);
++    const bool splits = (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE) &&
++                        std::none_of(backends.begin(), backends.end(), sd_backend_is_cpu);
++    if (!splits && backends.size() > 1) {
++        backends.resize(1);
++    }
++    return backends;
 +}
 +
  void StableDiffusionGGML::configure_weight_loading() {
@@ -54,10 +67,11 @@
 +        immediate_lora_blocker = "FP8 weights";
 +    } else {
 +        for (SDBackendModule module : {SDBackendModule::TE, SDBackendModule::DIFFUSION, SDBackendModule::VAE}) {
-+            ggml_backend_t backend = backend_manager.runtime_backend(module);
-+            if (backend != nullptr && !backend_adds_f32_into_f16(backend)) {
-+                immediate_lora_blocker = std::string("F16 weights on ") + ggml_backend_name(backend);
-+                break;
++            for (ggml_backend_t backend : weight_backends(backend_manager, module)) {
++                if (immediate_lora_blocker.empty() && !backend_adds_f32_into_f16(backend)) {
++                    immediate_lora_blocker = std::string("F16 weights on ") + ggml_backend_name(backend) +
++                                             " (convolution weights always load as F16)";
++                }
 +            }
          }
      }
@@ -68,7 +82,7 @@
          for (const auto& [type, _] : wtype_stat) {
              if (ggml_is_quantized(type)) {
                  have_quantized_weight = true;
-@@ -1056,6 +1094,10 @@
+@@ -1056,6 +1108,10 @@
              LOG_WARN(
                  "ComfyUI INT8/packed INT4 weights do not support the immediately LoRA apply mode; "
                  "using at_runtime instead");

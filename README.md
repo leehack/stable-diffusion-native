@@ -803,6 +803,19 @@ SD_FULL_VAE_MODEL=<sd-turbo.gguf> python3 -m unittest discover -s tests
 refuses the SDXS-to-SD-Turbo replacement, and keeps an unrestricted reload
 control on CPU and the available Metal backend.
 
+### LoRA apply mode
+
+With FP8 weights or weights that can land on Metal, the context uses
+`at_runtime` and warns if you request `immediately`. Convolution weights
+always load as F16, so the Metal fallback also applies to a linear-only LoRA
+on an F32 or BF16 model. Runtime application preserves the LoRA's image
+effect and adds work at every denoising step. TAESD LoRAs are skipped in
+runtime mode. Use [Required LoRAs](#required-loras) to detect an unconsumed
+adapter.
+
+The probe checks every device in a diffusion or text-encoder layer split
+without a CPU device and the first device in other backend lists.
+
 ### Required LoRAs
 
 `sd_dart_generate_image_required_loras_v1(ctx, params, images, count)` is

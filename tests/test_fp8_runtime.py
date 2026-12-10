@@ -12,8 +12,9 @@ linear and convolution adapters in every apply mode to each weight type.
 Without the patches an FP8 LoRA tensor crashes the CPU in every mode, and the
 immediately mode, which auto selects for these weights, crashes the CPU for
 FP8 weights and aborts Metal, whose F16 convolution weights it cannot add
-into (#31). GitHub's macOS runners list no Metal device; run this on a Mac
-with `SD_REQUIRE_METAL_GENERATION=1`.
+into (#31). GitHub's macOS runners list a paravirtual Metal device that can
+load a model for the auto-fit and LoRA fallback plan tests. Metal generation
+requires a physical Mac with `SD_REQUIRE_METAL_GENERATION=1`.
 
     SD_FP8_TARGET=<target>          a built Linux target; macOS defaults to
                                     the host's
@@ -227,16 +228,27 @@ class RuntimeTestCase(unittest.TestCase):
             self.skipTest(self.skip_reason)
 
     def generate(self, dtype: str, device: str, lora: str | None = None, mode: str = "",
-                 rules: str = "", model: Path | None = None) -> tuple[subprocess.CompletedProcess, bytes]:
+                 rules: str = "", max_vram: str = "",
+                 model: Path | None = None) -> tuple[subprocess.CompletedProcess, bytes]:
         """Generates one image; the result's stdout holds the runtime's log."""
         output = Path(self.directory.name) / "image.rgb"
         output.unlink(missing_ok=True)
         model = model or self.models[dtype]
         command = [str(self.probe), "generate", str(model), device, str(output)]
         if lora is not None:
-            command += [str(self.loras[lora]), mode] + ([rules] if rules else [])
+            command += [str(self.loras[lora]), mode]
+            if rules or max_vram:
+                command.append(rules)
+            if max_vram:
+                command.append(max_vram)
         result = subprocess.run(command, capture_output=True, text=True, timeout=600)
         return result, output.read_bytes() if output.is_file() else b""
+
+    def plan(self, dtype: str, backend: str, mode: str) -> str:
+        result = subprocess.run([str(self.probe), "plan", str(self.models[dtype]), backend, mode],
+                                capture_output=True, text=True, timeout=600)
+        self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
+        return result.stdout
 
     def generate_control(self, device: str) -> bytes:
         control, image = self.generate("F32", device)
@@ -416,7 +428,7 @@ class LoraRuntimeTest(RuntimeTestCase):
                         self.assert_matches(expected, image, f"{what} {mode} is not the at_runtime image")
                         # Metal cannot add into the F16 weights every model has.
                         falls_back = mode == "immediately" and (weights in FP8_TYPES or device.startswith("MTL"))
-                        if device == "CPU" or device.startswith("MTL"):
+                        if device in ("CPU", "BLAS") or device.startswith("MTL"):
                             self.assertEqual(falls_back, FALLBACK_WARNING in log, f"{what} {mode}:\n{log[-4000:]}")
 
     def test_lora_applies_on_the_cpu(self) -> None:
@@ -426,6 +438,59 @@ class LoraRuntimeTest(RuntimeTestCase):
         for device in self.gpus():
             with self.subTest(device=device):
                 self.check_device(device)
+
+    def test_lora_fallback_probes_where_weights_load(self) -> None:
+        metal = next((device for device in self.devices if device.startswith("MTL")), None)
+        if metal is None:
+            self.skipTest(f"no Metal device in {self.devices}")
+        if sys.platform == "darwin":
+            self.assertIn("BLAS", self.devices)
+        metal_weights = f"F16 weights on {metal}"
+        cases = [
+            ("F32", metal, f"{metal_weights} (convolution weights always load as F16)"),
+            ("F16", f"{metal}&CPU", metal_weights),
+            ("F16", f"CPU,te={metal}", metal_weights),
+            ("F16", f"CPU,vae={metal}", metal_weights),
+            ("F16", "CPU", None),
+            ("F16", f"CPU&{metal}", None),
+            ("F16", "diffusion=CPU,te=CPU,vae=CPU", None),
+        ]
+        if "BLAS" in self.devices:
+            cases.extend([
+                ("F16", f"CPU,diffusion=BLAS&{metal}", metal_weights),
+                ("F16", f"CPU,te=BLAS&{metal}", metal_weights),
+                ("F16", "BLAS", None),
+                ("F16", f"CPU,vae=BLAS&{metal}", None),
+            ])
+        for dtype, backend, blocker in cases:
+            with self.subTest(dtype=dtype, backend=backend):
+                log = self.plan(dtype, backend, "immediately")
+                if blocker is None:
+                    self.assertNotIn(FALLBACK_WARNING, log)
+                else:
+                    self.assertIn(FALLBACK_WARNING, log)
+                    self.assertIn(blocker, log)
+
+    def test_lora_falls_back_for_a_layer_split_onto_metal(self) -> None:
+        metal = [device for device in self.gpus() if device.startswith("MTL")]
+        if not metal:
+            self.skipTest(f"no Metal device in {self.devices}")
+        self.generate_control(metal[0])
+        self.assertIn("BLAS", self.devices)
+        backend = f"CPU,diffusion=BLAS&{metal[0]}"
+        for lora in ("linear", "conv"):
+            with self.subTest(lora=lora):
+                log, expected = self.generate_with_lora(f"{lora} LoRA at_runtime", "F16", backend, lora,
+                                                        "at_runtime", max_vram="BLAS=0.001")
+                self.assertIn(f"graph-cut layer split: {metal[0]} <- segments", log)
+                log, image = self.generate_with_lora(f"{lora} LoRA immediately", "F16", backend, lora,
+                                                     "immediately", max_vram="BLAS=0.001")
+                self.assertIn(FALLBACK_WARNING, log)
+                self.assert_matches(expected, image, f"{lora} LoRA differs from the at_runtime image")
+
+        log, _ = self.generate_with_lora("TAESD LoRA on a CPU-first list", "F16", f"CPU&{metal[0]}",
+                                         "tae", "immediately")
+        self.assertNotIn(FALLBACK_WARNING, log)
 
     def test_lora_falls_back_for_a_module_on_metal(self) -> None:
         metal = [device for device in self.gpus() if device.startswith("MTL")]
@@ -460,6 +525,18 @@ class LoraRuntimeTest(RuntimeTestCase):
 
 
 class PinnedGgmlMetalTest(unittest.TestCase):
+    def test_pinned_split_placement_matches_the_lora_probe(self) -> None:
+        engine = PINNED_MODELS.parent / "pipeline" / "diffusion_engine.cpp"
+        if not engine.is_file():
+            if os.environ.get("CI"):
+                self.fail("third_party/stable-diffusion.cpp is not checked out")
+            self.skipTest("third_party/stable-diffusion.cpp is not checked out")
+        source = engine.read_text()
+        message = "placement changed; re-derive weight_backends() in patches/lora_immediate_fallback.patch"
+        self.assertIn("if (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE) {",
+                      source, message)
+        self.assertIn("layer split across a CPU device is not supported", source, message)
+
     # A source assertion is a review alarm, never runtime retirement proof.
     def test_pinned_ggml_metal_still_needs_the_patch(self) -> None:
         metal = GGML_METAL
