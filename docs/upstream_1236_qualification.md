@@ -5,17 +5,17 @@ PR [#74](https://github.com/leehack/stable-diffusion-native/pull/74).
 Qualification of the proposed **v0.5.0** artifacts, run 2026-12-13. Nothing is
 tagged or published.
 
-**Device re-verification pending:** the initial candidate was killed for
-memory on iPhone SE 3. The Apple disk fallback is covered by local controls.
-See [iPhone SE 3](#iphone-se-3-memory-regression) for the before state and
-the criteria for the next prepared build.
+**Device re-verification pending:** on iPhone SE 3, the initial candidate
+was killed and the disk-only repair exceeded 1.75 GB during the second
+generation. The updated carry suppresses model read-ahead when automatic
+placement falls back to disk. See [iPhone SE 3](#iphone-se-3-memory-regression).
 
 ## Initial prepared candidate
 
 The artifact hashes and hardware results in this record refer to the initial
-prepare run. The fallback candidate needs a fresh prepare run at the reviewed
-owner source. Its source SHA, run ID, and manifest and archive hashes will be
-recorded with the device receipts.
+prepare run unless specified. The read-ahead fix needs a fresh prepare run at
+the reviewed owner source. Record its source SHA, run ID, and manifest and
+archive hashes with the device receipts.
 
 | Item | Value |
 | --- | --- |
@@ -134,16 +134,48 @@ matched explicit disk (`8dc48ae66fa36c78`). Peak process footprint was
 2.39 GB before the carry, 2.10 GB with it, and 2.30 GB with explicit disk on
 this Mac. These host measurements do not establish the SE 3 footprint.
 
+The disk-only candidate at `20cb6512` completed all images and emitted
+three disk-placement lines at create. Its artifacts came from [prepare run
+49102602244](https://github.com/leehack/stable-diffusion-native/actions/runs/49102602244),
+with manifest SHA-256
+`e949d2ec33cff4cceff4ae5ce2d36205839f4f36e34717971f0046655c248a95`.
+
+| iPhone SE 3, disk-only candidate | Generation 1 peak | Generation 2 peak |
+| --- | ---: | ---: |
+| First default session | 1.664 GB | 2.010 GB |
+| Second default session | 1.664 GB | 1.886 GB |
+| Verbose session | 1.664 GB | 2.017 GB |
+
+During the second generation of the verbose session, prompt encoding queued
+445.91 MiB of diffusion weights in host memory. Those weights overlapped
+their Metal copies. The read-ahead budget is based on system-wide memory,
+while iOS enforces a per-process limit. On the same prepared bytes,
+`disable_prefetch=1` completed three generations under 1.665 GB and kept the
+same image. System memory was low enough to constrain read-ahead in that
+session, so the host failing-first test supplies the causal control.
+
+The carry now clears the next-model read-ahead target when any automatic
+component is on disk. Segment prefetch and caller-selected disk placement
+retain their existing behavior. On the M4 Max, the previous build queued
+read-ahead for the automatic disk plan. The new build suppresses it and
+produces the same image. A fitting Metal plan with lazy load still reads
+ahead. The eagerly loaded 12 MB explicit-disk fixture queued no model
+read-ahead even before the fix, so H7 and its M7 mutation were omitted.
+The real SD-Turbo explicit-disk control still queued 94.47 MiB after the
+fix. Under the constrained automatic plan it queued no model read-ahead,
+and the output matched explicit disk.
+
 | Re-verification on newly prepared artifacts | Acceptance |
 | --- | --- |
-| `iphonese3-26-3`, `steps-se3-turbo-log.txt`, two sessions | Both generations in each session, image `9ee0c03380cfc134`, `ALL_STEPS_DONE`, three disk-placement lines, peak at most 1.75 GB, and no `JetsamEvent` naming `LaneS3`. Retain the +30 s disposal sample. |
-| `iphonese3-26-3`, `steps-se3.txt` | Repeat the FP8 fixtures and SDXS Metal results from the initial candidate. Record whether SDXS selects disk. |
-| `iphone16pro-18-3` and `iphone17pro-26-5`, `steps-footprint.txt` with `log=1` | Zero fallback lines, images `8dc48ae66fa36c78` and `41d2817ad5f88a2a`, and footprints inside the ranges in this record. |
-| Linux, Windows and Android libraries | Compare library SHA-256s with run 49065778597. If bytes differ, repeat SD-Turbo and SDXS parity on one Linux L4 VM and `caiman-35`. |
+| `iphonese3-26-3`, `steps-se3-turbo-log.txt`, `gens=3` | Two default sessions with `log=1` and a third with `verbose=1`. Require `9ee0c03380cfc134` for every image, `ALL_STEPS_DONE`, three disk lines at create, peak at most 1.75 GB after every generation, 503 first-use diffusion tensors read from file in the first generation and 487 in each later generation, no model read-ahead in the verbose session, and no `JetsamEvent` naming `LaneS3`. Keep the +30 s disposal sample. |
+| `iphonese3-26-3`, `steps-se3.txt` | Rebuild the probe with the new artifacts. Match the initial FP8 and SDXS Metal results. Record whether SDXS selects disk. |
+| `iphone16pro-18-3` and `iphone17pro-26-5`, `steps-footprint.txt` with `log=1` | Rebuild the probe with the new artifacts. Require zero fallback lines, images `8dc48ae66fa36c78` and `41d2817ad5f88a2a`, and footprints inside the ranges in this record. |
+| Linux L4, `linux-x64` and `linux-x64-vulkan` | Run the Linux parity probe on both new archives and compare SD-Turbo and SDXS with released references. |
+| Android, `caiman-35` | Carry forward parity if the library matches run 49102602244 byte for byte. Repeat parity if it differs. |
+| Windows | The coordinator decides whether to repeat parity or carry forward the WP3 result based on the Apple-only source scope. |
 
-The default, lazy-load, and disabled-prefetch failures above remain the
-before state. Update the prepare provenance and this table after device
-re-verification.
+The disk-only artifacts also report `sd_version() == "unknown"`. Track that
+version metadata separately from memory qualification before release.
 
 ## Android, Device Run
 
@@ -189,6 +221,7 @@ Run locally on an M4 Max during implementation. Each was caught unless noted.
 | Required LoRA, temporary merge count | survives one backend; caught with a BLAS and Metal split |
 | Loader scratch | heap ZIP scratch, missing deallocation, retained tagged mapping |
 | Apple disk fallback | removed loop, missing GPU budget guard, reversed priority, stale placement accounting. Explicit placement guard is not observable through the guarded budget route. |
+| Apple fallback read-ahead | Removed suppression restores read-ahead and fails H5. The eager explicit-disk fixture cannot observe removal of the automatic-placement guard (M7). |
 | Vulkan shaders | `D_TYPE(0)` restored in `tri.comp` and `diag.comp` |
 | Apple allocators | backports reversed: footprint and artifact check |
 

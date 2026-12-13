@@ -33,3 +33,21 @@ diff --git a/src/dgl/run_plan.cpp b/src/dgl/run_plan.cpp
      }
 
      void RunPlan::update_priorities() {
+@@ -354,6 +378,17 @@
+                 phase  = next;
+             }
+         }
++#if defined(__APPLE__)
++        // Read-ahead takes half of the memory that is free system-wide and holds it in host memory
++        // next to the Metal copy it fills. A plan that had to keep weights on disk has no room for
++        // both under the iOS process limit.
++        if (std::any_of(models_.begin(), models_.end(), [](const ModelEntry& entry) {
++                return entry.automatic && entry.memory.mode == ModelManager::ResidencyMode::Disk;
++            })) {
++            target = 0;
++            phase  = SIZE_MAX;
++        }
++#endif
+         const bool decode = target && graph_.phases[phase].name == "vae_decode";
+         state_.context.models->residency().set_model_prefetch(current_, target, phase, decode);
+         if (enabled_)

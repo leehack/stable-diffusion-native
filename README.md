@@ -680,7 +680,8 @@ preparation and returns `SD_STATUS_UNSUPPORTED` with a diagnostic when
 they are violated. [Owner #34](https://github.com/leehack/stable-diffusion-native/issues/34)
 
 On Apple, auto-fit places eligible GPU components on disk, lowest priority
-first, when the GPU and RAM budgets cannot hold the plan.
+first, when the GPU and RAM budgets cannot hold the plan. The fallback
+keeps model read-ahead off for that plan.
 
 ## Release
 

@@ -19,6 +19,7 @@ import build  # noqa: E402
 
 PLAN_ROW = re.compile(r"^create:\s+(\S+): (\d+\.\d+) MiB params, compute \S+, params (\S+)", re.MULTILINE)
 DISK_PLACEMENT = "weights stay on disk"
+READ_AHEAD = "model prefetch: queued"
 
 
 class ContextCreateRuntimeTest(unittest.TestCase):
@@ -97,6 +98,10 @@ class ContextCreateRuntimeTest(unittest.TestCase):
         self.assertEqual(3, len(rows), log)
         return rows, log
 
+    def explicit_disk_generation(self, backend, output):
+        rows, log = self.placement(backend=backend, params_backend="disk", output=output)
+        self.assertEqual({"disk"}, {params for _, params in rows.values()}, log)
+
     def test_unfit_metal_plan_uses_disk_and_reuses_components(self):
         backend = self.metal_device()
         automatic = self.work / "auto-disk.rgb"
@@ -105,8 +110,7 @@ class ContextCreateRuntimeTest(unittest.TestCase):
         self.assertEqual({"disk"}, {params for _, params in rows.values()}, log)
         self.assertEqual(3, log.count(DISK_PLACEMENT), log)
         self.assertNotRegex(log, r"(?m)^generate:.* weights:")
-        persisted, explicit_log = self.placement(backend=backend, params_backend="disk", output=explicit)
-        self.assertEqual({"disk"}, {params for _, params in persisted.values()}, explicit_log)
+        self.explicit_disk_generation(backend, explicit)
         self.assertEqual(explicit.read_bytes(), automatic.read_bytes())
 
     def test_metal_plan_stops_after_moving_the_decoder(self):
@@ -126,6 +130,22 @@ class ContextCreateRuntimeTest(unittest.TestCase):
                 rows, log = self.placement(backend=backend, max_vram=max_vram)
                 self.assertNotIn("disk", {params for _, params in rows.values()}, log)
                 self.assertNotIn(DISK_PLACEMENT, log)
+
+    def test_disk_fallback_reads_no_model_ahead(self):
+        backend = self.metal_device()
+        automatic = self.work / "disk-no-read-ahead.rgb"
+        explicit = self.work / "disk-explicit-reference.rgb"
+        _, log = self.placement(backend=backend, max_vram=1, max_ram=0.5, output=automatic)
+        self.assertIn(DISK_PLACEMENT, log)
+        self.assertNotIn(READ_AHEAD, log)
+        self.explicit_disk_generation(backend, explicit)
+        self.assertEqual(explicit.read_bytes(), automatic.read_bytes())
+
+    def test_fitting_metal_plan_still_reads_ahead(self):
+        _, log = self.placement(backend=self.metal_device(), eager=False,
+                                output=self.work / "fitting-read-ahead.rgb")
+        self.assertNotIn(DISK_PLACEMENT, log)
+        self.assertIn(READ_AHEAD, log)
 
     def test_cpu_plan_does_not_select_disk(self):
         before, _ = self.placement(eager=False)
