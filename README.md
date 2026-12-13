@@ -681,7 +681,27 @@ they are violated. [Owner #34](https://github.com/leehack/stable-diffusion-nativ
 
 On Apple, auto-fit places eligible GPU components on disk, lowest priority
 first, when the GPU and RAM budgets cannot hold the plan. The fallback
-keeps model read-ahead off for that plan.
+keeps model read-ahead off for that plan. A component placed on disk stays
+there for the life of the context, even if memory frees up later. Other
+platforms never place weights on disk automatically.
+
+## Changes in v0.5.0 since v0.4.0-5
+
+- The context creation and image generation exports are replaced:
+
+  | Removed | Replacement |
+  | --- | --- |
+  | `sd_dart_new_sd_ctx` | `sd_dart_ctx_create_v2` |
+  | `sd_dart_new_sd_ctx_intrinsic_tiny_v1` | `sd_dart_ctx_create_intrinsic_tiny_v2` |
+  | `sd_dart_generate_image` | `sd_dart_generate_image_v2` |
+  | `sd_dart_generate_image_required_loras_v1` | `sd_dart_generate_image_required_loras_v2` |
+
+- The plain image export refuses an unreadable, target-less or unmatched LoRA
+  adapter.
+- Both image exports refuse TAESD-only adapters.
+- Explicit `merge` into an FP8 layout the runtime cannot write returns an error.
+- Auto-fit places weights on disk only on Apple, and reads no model ahead for
+  such a plan. v0.4.0-5 also used disk on other GPU platforms.
 
 ## Release
 

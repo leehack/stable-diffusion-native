@@ -18,6 +18,10 @@ also suppressing model read-ahead, every generation stays under 1.67 GB. See
 | Prepare run (`publish=false`) | [49120608361](https://github.com/leehack/stable-diffusion-native/actions/runs/49120608361) |
 | `manifest.json` SHA-256 | `4aba8994301dd3eb994df3b3f76036bd37907d6379d3004df5a26435f140f580` |
 
+This run was dispatched from the PR branch, so it cannot be replay-published: a
+publish replay accepts only a prepare run from `main`. Publishing needs a new
+prepare run there and a comparison of its libraries with this record.
+
 | Runtime archive | SHA-256 |
 | --- | --- |
 | `linux-x64` | `5bc5ec0f2bd37a13226965191d6b36a333bba94f1184fb42b4a4d7e642de8c21` |
@@ -286,6 +290,7 @@ Run locally on an M4 Max during implementation. Each was caught unless noted.
 | Real FP8 checkpoint on L4 and on devices | synthetic fixtures only there; real checkpoints ran on the M4 Max |
 | Android device booted with 16 KiB pages | both devices use 4 KiB pages; ELF alignment checked |
 | Multi-GPU run plan | single-GPU hosts only |
+| Windows L4 parity on the final prepared bytes | both Apple hunks are `__APPLE__`-only; the initial candidate's bytes passed |
 | Dart host on physical iOS and Android | native probe only; CI covers Dart on desktop |
 | Unit suite and `ExitProcess` log-flag case on the Windows L4 host | prepared-byte probe only; CI runs both on `windows-2022` |
 | Integrated-only Vulkan, AMD and Intel GPUs | hardware unavailable; stand-in tests only |
