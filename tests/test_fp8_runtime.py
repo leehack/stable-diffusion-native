@@ -63,6 +63,7 @@ CONV_TARGET = "model.diffusion_model.x_embedder.proj"
 TE_TARGET = "text_encoders.t5xxl.transformer.encoder.block.0.layer.0.SelfAttention.q"
 TAE_TARGET = "tae.decoder.layers.11"
 LORAS = {"linear": (LINEAR_TARGET, "F16"), "linear-fp8": (LINEAR_TARGET, "F8_E4M3"),
+         "linear-fp8-e5m2": (LINEAR_TARGET, "F8_E5M2"),
          "conv": (CONV_TARGET, "F16"), "te": (TE_TARGET, "F16"), "tae": (TAE_TARGET, "F16")}
 LORA_RANK = 4
 LORA_DOWN_VALUES = [((i * 5) % 9 - 4) / 32 for i in range(9)]
@@ -395,6 +396,15 @@ class LoraRuntimeTest(RuntimeTestCase):
         for device in self.gpus():
             with self.subTest(device=device):
                 self.check_device(device)
+
+    def test_e5m2_adapter_merges_on_cpu_with_f16_base_weights(self) -> None:
+        self.generate_control("CPU")
+        _, forward = self.generate_with_lora("E5M2 adapter forward", "F16", "CPU",
+                                             "linear-fp8-e5m2", "forward")
+        log, merged = self.generate_with_lora("E5M2 adapter merge", "F16", "CPU",
+                                              "linear-fp8-e5m2", "merge")
+        self.assertIn("LoRA apply mode: merge", log)
+        self.assert_matches(forward, merged, "E5M2 adapter on CPU")
 
     def test_merge_applies_on_metal_f16(self) -> None:
         metal = next((device for device in self.devices if device.startswith("MTL")), None)
