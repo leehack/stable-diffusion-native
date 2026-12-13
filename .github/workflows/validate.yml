@@ -114,7 +114,8 @@ jobs:
   linux-asan-native:
     name: exit teardown (Linux native address sanitizer)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # A cold GCC ASan build of master-1236 needs longer than the release build.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:

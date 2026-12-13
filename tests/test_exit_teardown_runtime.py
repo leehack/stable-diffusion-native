@@ -128,7 +128,9 @@ def sanitized_library(sanitizer: str, target: build.Target = TARGET) -> Path:
     """Builds the runtime as `tools/build.py` does, plus the sanitizer."""
     work_dir = build.BUILD_ROOT / f"{target.name}-{sanitizer}"
     work_dir.mkdir(parents=True, exist_ok=True)
-    flags = f"-fsanitize={sanitizer} -fno-omit-frame-pointer -g"
+    # Keep source locations in Linux ASan traces without GCC's full variable tracking.
+    debug_info = "-g1" if sys.platform == "linux" else "-g"
+    flags = f"-fsanitize={sanitizer} -fno-omit-frame-pointer {debug_info}"
     args = [f"{arg} {flags}" if arg.startswith("-DCMAKE_SHARED_LINKER_FLAGS=") else arg
             for arg in build.configure_args(target, work_dir)]
     args += [f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags}"]
