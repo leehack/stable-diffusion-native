@@ -5,10 +5,17 @@ PR [#74](https://github.com/leehack/stable-diffusion-native/pull/74).
 Qualification of the proposed **v0.5.0** artifacts, run 2026-12-13. Nothing is
 tagged or published.
 
-**One row fails:** on a 4 GB iPhone the candidate is killed for memory where
-`v0.4.0-5` succeeds. See [iPhone SE 3](#iphone-se-3-memory-regression).
+**Device re-verification pending:** the initial candidate was killed for
+memory on iPhone SE 3. The Apple disk fallback is covered by local controls.
+See [iPhone SE 3](#iphone-se-3-memory-regression) for the before state and
+the criteria for the next prepared build.
 
-## Candidate
+## Initial prepared candidate
+
+The artifact hashes and hardware results in this record refer to the initial
+prepare run. The fallback candidate needs a fresh prepare run at the reviewed
+owner source. Its source SHA, run ID, and manifest and archive hashes will be
+recorded with the device receipts.
 
 | Item | Value |
 | --- | --- |
@@ -95,7 +102,7 @@ on Metal with identical images. The A15 reports BF16 support.
 ### iPhone SE 3 memory regression
 
 SD-Turbo q8_0, full VAE, 512×512, `MTL0`, eager load, two generations. iOS
-allows the process 2098 MB.
+allows the process 2098 MiB (about 2200 MB).
 
 | Runtime and option | Result | Peak MB |
 | --- | --- | ---: |
@@ -105,12 +112,38 @@ allows the process 2098 MB.
 | candidate, `disable_prefetch=true` | killed after the first generation | 1644 after the first |
 | candidate, `params_backend=disk` | passes, same image | 1665 |
 
-`v0.4.0-5` auto-fit placed all three models' parameters on disk
-(`params disk` in its log). The candidate logs no such placement and keeps
-weights resident between stages; its planner moves weights only when there is
-more than one device budget. `params_backend=disk` is a caller workaround, not
-a fix. iPhone 16 Pro and 17 Pro complete the same model with both runtimes at
-about 2.0 GB.
+`v0.4.0-5` auto-fit placed all three components' weights on disk. Upstream
+[#2470](https://github.com/leejet/stable-diffusion.cpp/pull/2470) removed
+that fallback. The initial candidate identified an over-budget single-GPU
+plan and kept its automatic weights resident. Metal reported a working-set
+budget above the app's memory limit, so iOS killed the process before
+device-pressure reclaim could run. Explicit disk placement completed both
+generations at a 1665 MB peak with the same image.
+
+The Apple-only carry restores disk placement for automatic GPU components
+when the combined GPU and RAM budgets cannot hold the plan. It places the
+lowest-priority component first and stops when the remaining plan fits.
+Guarded create and subsequent generations use the same planner and cache.
+
+On the M4 Max, the unpatched budget controls kept every component on Metal.
+With the carry, the smaller budget moved all three components to disk and
+matched the explicit-disk image byte for byte. The intermediate budget
+moved only the decoder. The fit and CPU controls kept their original
+placement. With SD-Turbo under the constrained Mac budgets, both generations
+matched explicit disk (`8dc48ae66fa36c78`). Peak process footprint was
+2.39 GB before the carry, 2.10 GB with it, and 2.30 GB with explicit disk on
+this Mac. These host measurements do not establish the SE 3 footprint.
+
+| Re-verification on newly prepared artifacts | Acceptance |
+| --- | --- |
+| `iphonese3-26-3`, `steps-se3-turbo-log.txt`, two sessions | Both generations in each session, image `9ee0c03380cfc134`, `ALL_STEPS_DONE`, three disk-placement lines, peak at most 1.75 GB, and no `JetsamEvent` naming `LaneS3`. Retain the +30 s disposal sample. |
+| `iphonese3-26-3`, `steps-se3.txt` | Repeat the FP8 fixtures and SDXS Metal results from the initial candidate. Record whether SDXS selects disk. |
+| `iphone16pro-18-3` and `iphone17pro-26-5`, `steps-footprint.txt` with `log=1` | Zero fallback lines, images `8dc48ae66fa36c78` and `41d2817ad5f88a2a`, and footprints inside the ranges in this record. |
+| Linux, Windows and Android libraries | Compare library SHA-256s with run 49065778597. If bytes differ, repeat SD-Turbo and SDXS parity on one Linux L4 VM and `caiman-35`. |
+
+The default, lazy-load, and disabled-prefetch failures above remain the
+before state. Update the prepare provenance and this table after device
+re-verification.
 
 ## Android, Device Run
 
@@ -155,6 +188,7 @@ Run locally on an M4 Max during implementation. Each was caught unless noted.
 | Required LoRA | no final check, no running total, no high-noise refusal |
 | Required LoRA, temporary merge count | survives one backend; caught with a BLAS and Metal split |
 | Loader scratch | heap ZIP scratch, missing deallocation, retained tagged mapping |
+| Apple disk fallback | removed loop, missing GPU budget guard, reversed priority, stale placement accounting. Explicit placement guard is not observable through the guarded budget route. |
 | Vulkan shaders | `D_TYPE(0)` restored in `tri.comp` and `diag.comp` |
 | Apple allocators | backports reversed: footprint and artifact check |
 

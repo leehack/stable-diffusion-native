@@ -2,6 +2,7 @@
 
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,9 @@ from tests import test_fp8_runtime as fixtures
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 import build  # noqa: E402
+
+PLAN_ROW = re.compile(r"^create:\s+(\S+): (\d+\.\d+) MiB params, compute \S+, params (\S+)", re.MULTILINE)
+DISK_PLACEMENT = "weights stay on disk"
 
 
 class ContextCreateRuntimeTest(unittest.TestCase):
@@ -51,15 +55,84 @@ class ContextCreateRuntimeTest(unittest.TestCase):
         cls.model = cls.work / "fixture.safetensors"
         fixtures.write_weight_copies(source_model, {"F32": cls.model})
 
-    def command(self, model=None, *, eager=True, vae="", tae=None, control="", action="check", output=None):
+    def command(self, model=None, *, backend="CPU", eager=True, vae="", tae=None, control="",
+                action="check", output=None, max_vram="", max_ram="", params_backend=""):
         model = self.model if model is None else model
-        return [str(self.probe), str(model), "CPU", str(int(eager)), str(vae),
-                str(model if tae is None else tae), str(control), action, str(output or "-")]
+        return [str(self.probe), str(model), backend, str(int(eager)), str(vae),
+                str(model if tae is None else tae), str(control), action, str(output or "-"),
+                str(max_vram), str(max_ram), params_backend]
 
     def run_probe(self, *args, **kwargs):
         result = subprocess.run(self.command(*args, **kwargs), capture_output=True, text=True, timeout=120)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         return result.stdout
+
+    def metal_device(self):
+        cls = type(self)
+        if not hasattr(cls, "metal_backend"):
+            result = subprocess.run([str(self.probe), "devices"], capture_output=True, text=True,
+                                    check=True, timeout=120)
+            backend = next((line.split()[0] for line in result.stdout.splitlines() if line.startswith("MTL")), "")
+            reason = "no Metal device available"
+            if backend:
+                output = self.work / "metal-smoke.rgb"
+                smoke = subprocess.run(
+                    self.command(backend=backend, action="generate", output=output),
+                    capture_output=True, text=True, timeout=120,
+                )
+                if smoke.returncode or not output.is_file():
+                    reason = f"{backend} cannot generate:\n{smoke.stdout[-2000:]}{smoke.stderr[-2000:]}"
+                    backend = ""
+            cls.metal_backend, cls.metal_skip_reason = backend, reason
+        if not cls.metal_backend:
+            if os.environ.get("SD_REQUIRE_METAL_GENERATION"):
+                self.fail(cls.metal_skip_reason)
+            self.skipTest(cls.metal_skip_reason)
+        return cls.metal_backend
+
+    def placement(self, *, output=None, **options):
+        log = self.run_probe(action="plan" if output is None else "plan-generate", output=output, **options)
+        self.assertIn("create 0 context 1 tracked 1 control 0", log)
+        rows = {name: (float(mib), params) for name, mib, params in PLAN_ROW.findall(log)}
+        self.assertEqual(3, len(rows), log)
+        return rows, log
+
+    def test_unfit_metal_plan_uses_disk_and_reuses_components(self):
+        backend = self.metal_device()
+        automatic = self.work / "auto-disk.rgb"
+        explicit = self.work / "explicit-disk.rgb"
+        rows, log = self.placement(backend=backend, max_vram=1, max_ram=0.5, output=automatic)
+        self.assertEqual({"disk"}, {params for _, params in rows.values()}, log)
+        self.assertEqual(3, log.count(DISK_PLACEMENT), log)
+        self.assertNotRegex(log, r"(?m)^generate:.* weights:")
+        persisted, explicit_log = self.placement(backend=backend, params_backend="disk", output=explicit)
+        self.assertEqual({"disk"}, {params for _, params in persisted.values()}, explicit_log)
+        self.assertEqual(explicit.read_bytes(), automatic.read_bytes())
+
+    def test_metal_plan_stops_after_moving_the_decoder(self):
+        backend = self.metal_device()
+        before, _ = self.placement(backend=backend)
+        decoder, = before.keys() - {"load_dit", "load_text_encoder"}
+        higher_priority = sum(before[name][0] for name in ("load_dit", "load_text_encoder"))
+        max_ram = (higher_priority + before[decoder][0] / 2) / 1024
+        rows, log = self.placement(backend=backend, max_vram=2, max_ram=max_ram)
+        self.assertEqual({decoder}, {name for name, (_, params) in rows.items() if params == "disk"}, log)
+        self.assertEqual(1, log.count(DISK_PLACEMENT), log)
+
+    def test_metal_plan_keeps_weights_resident_when_gpu_or_ram_fits(self):
+        backend = self.metal_device()
+        for max_vram in ("", 1):
+            with self.subTest(max_vram=max_vram):
+                rows, log = self.placement(backend=backend, max_vram=max_vram)
+                self.assertNotIn("disk", {params for _, params in rows.values()}, log)
+                self.assertNotIn(DISK_PLACEMENT, log)
+
+    def test_cpu_plan_does_not_select_disk(self):
+        before, _ = self.placement(eager=False)
+        max_ram = sum(mib for mib, _ in before.values()) / 2048
+        rows, log = self.placement(eager=False, max_ram=max_ram)
+        self.assertNotIn("disk", {params for _, params in rows.values()}, log)
+        self.assertNotIn(DISK_PLACEMENT, log)
 
     def test_create_builds_each_component_and_first_generation_reuses_them(self):
         output = self.work / "reused.rgb"

@@ -5,13 +5,27 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    if (argc != 9) {
-        std::fprintf(stderr, "usage: %s model backend eager vae tae control action output\n", argv[0]);
+    if (argc == 2 && std::string(argv[1]) == "devices") {
+        std::vector<char> devices(sd_list_devices(nullptr, 0) + 1);
+        sd_list_devices(devices.data(), devices.size());
+        std::puts(devices.data());
+        return 0;
+    }
+    if (argc != 9 && argc != 12) {
+        std::fprintf(stderr, "usage: %s devices | model backend eager vae tae control action output"
+                             " [max_vram max_ram params_backend]\n", argv[0]);
         return 2;
     }
     const std::string action = argv[7];
     auto options = image_test::context_options(argv[1], argv[2]);
     image_test::require(sd_opt_set_bool(options.get(), "eager_load", argv[3][0] == '1'));
+    if (argc == 12) {
+        const char* placement[] = {"max_vram", "max_ram", "params_backend"};
+        for (int i = 0; i < 3; ++i) {
+            if (argv[9 + i][0])
+                image_test::require(sd_opt_set_string(options.get(), placement[i], argv[9 + i]));
+        }
+    }
     const char* keys[] = {"vae_path", "taesd_path", "control_net_path"};
     for (int i = 0; i < 3; ++i) {
         if (argv[4 + i][0])
@@ -20,7 +34,7 @@ int main(int argc, char** argv) {
 
     sd_dart_log_enable();
     sd_dart_progress_enable();
-    sd_dart_log_set_level(SD_LOG_INFO);
+    sd_dart_log_set_level(action == "plan" || action == "plan-generate" ? SD_LOG_VERBOSE : SD_LOG_INFO);
     sd_ctx_t* context = reinterpret_cast<sd_ctx_t*>(1);
     const int before = sd_dart_exit_tracked_count();
     const auto create = action == "intrinsic" ? sd_dart_ctx_create_intrinsic_tiny_v2 : sd_dart_ctx_create_v2;
@@ -54,7 +68,7 @@ int main(int argc, char** argv) {
             sd_get_model_version_name(context) != version ||
             sd_dart_ctx_has_control_net_v2(context) != control)
             exit_code = 4;
-    } else if (action == "generate" || action == "wait" || action == "control-generate") {
+    } else if (action == "generate" || action == "wait" || action == "control-generate" || action == "plan-generate") {
         if (action == "wait") {
             std::puts("ready");
             std::fflush(stdout);

@@ -140,6 +140,10 @@ sd_native_carry_patch(lora_merge_fp8_refusal.patch src/dgl/models/model_runtime.
 sd_native_carry_patch(lora_required_v2.patch src/api/generation.cpp src/api/generation_program.cpp
     src/dgl/models/lora.h src/dgl/models/lora.cpp src/dgl/models/model_base.h
     src/model/adapter/lora.hpp src/model/adapter/lora_merge.cpp)
+if(APPLE)
+    # Preserve the original source and log line numbers in non-Apple binaries.
+    sd_native_carry_patch(auto_fit_disk_fallback.patch src/dgl/run_plan.cpp)
+endif()
 get_property(patched_headers GLOBAL PROPERTY SD_NATIVE_PATCHED_HEADERS)
 foreach(previous_header IN LISTS previous_patched_headers)
     if(NOT previous_header IN_LIST patched_headers)

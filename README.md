@@ -679,6 +679,9 @@ A nonempty `max_vram` requires `auto_fit=true` and an empty
 preparation and returns `SD_STATUS_UNSUPPORTED` with a diagnostic when
 they are violated. [Owner #34](https://github.com/leehack/stable-diffusion-native/issues/34)
 
+On Apple, auto-fit places eligible GPU components on disk, lowest priority
+first, when the GPU and RAM budgets cannot hold the plan.
+
 ## Release
 
 Run the `Native Build & Release` workflow with a tag such as `v0.1.0`. Tags are
