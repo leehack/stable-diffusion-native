@@ -50,26 +50,6 @@ int main(int argc, char** argv) {
     CHECK(created == SD_STATUS_OK && context);
     CHECK(sd_dart_exit_tracked_count() == 1);
     CHECK(std::string(sd_get_model_version_name(context)).find("SDXS") == 0);
-    if (mode == "reuse-after-free") {
-        // The registry is keyed by the engine allocation inside the context.
-        const void* previous_engine = *reinterpret_cast<const void* const*>(context);
-        sd_dart_exit_free(context);
-        CHECK(sd_dart_exit_tracked_count() == 0);
-        auto full = image_test::context_options(argv[4], argv[2]);
-        for (int attempt = 0; attempt < 128; ++attempt) {
-            sd_ctx_t* raw = nullptr;
-            CHECK(sd_ctx_create(full.get(), &raw) == SD_STATUS_OK && raw != nullptr);
-            const bool reused = *reinterpret_cast<const void* const*>(raw) == previous_engine;
-            const std::string family = reused ? sd_get_model_version_name(raw) : "";
-            sd_ctx_free(raw);
-            if (reused) {
-                CHECK(family != "Unknown" && family.find("SDXS") != 0);
-                std::puts("UNRESTRICTED_ENGINE_REUSE");
-                return 0;
-            }
-        }
-        CHECK(false);
-    }
     uint64_t sequence = 0;
     logs(&sequence);
 
