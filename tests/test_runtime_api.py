@@ -22,7 +22,7 @@ class RuntimeApiTest(unittest.TestCase):
             self.fail(reason)
         self.skipTest(reason)
 
-    def test_context_defaults_and_component_conversion(self):
+    def test_opaque_status_outputs_and_component_conversion(self):
         target_name = os.environ.get("SD_RUNTIME_API_TARGET", "")
         if not target_name and sys.platform == "darwin":
             target_name = "macos-arm64" if platform.machine() == "arm64" else "macos-x64"

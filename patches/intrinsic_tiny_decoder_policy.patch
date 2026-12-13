@@ -1,128 +1,73 @@
---- a/src/stable-diffusion.cpp
-+++ b/src/stable-diffusion.cpp
-@@ -11,6 +11,10 @@
- #include "pipeline/diffusion_engine.h"
- #include "pipeline/generation.h"
- #include "pipeline/request.h"
+diff --git a/src/api/generation.cpp b/src/api/generation.cpp
+--- a/src/api/generation.cpp
++++ b/src/api/generation.cpp
+@@ -16,6 +16,8 @@
+ #include "dgl/models/component_sources.h"
+ #include "model/vae/geometry.hpp"
+ #include "name_conversion.h"
 +
-+// Implemented by the owner wrapper; policy state outlives C exit teardown.
 +bool sd_dart_intrinsic_tiny_required(const void* engine);
+
+ namespace sd::api {
+     GenerationModel::GenerationModel(std::shared_ptr<sd_opt_t> source, Operation purpose)
+@@ -82,6 +84,17 @@
+         require_file_access(path, SD_DGL_FILE_READ_MODEL);
+         if ((sd_version_is_minimax_h3(family) || sd_version_is_ltxav(family)) && settings.vae_path && *settings.vae_path)
+             require_file_access(settings.vae_path, SD_DGL_FILE_READ_MODEL);
++        bool decoder_refused = false;
++        const auto validate_decoder = [&](SDVersion version) {
++            if (sd_dart_intrinsic_tiny_required(&context) &&
++                ((version != VERSION_SDXS_512_DS && version != VERSION_SDXS_09) ||
++                 (settings.vae_path && *settings.vae_path) || (settings.taesd_path && *settings.taesd_path))) {
++                const char* message = "intrinsic tiny decoder policy rejects this model or external decoder";
++                LOG_ERROR("%s", message);
++                decoder_refused = true;
++                throw dgl::Error(SD_STATUS_UNSUPPORTED, message);
++            }
++        };
+         bool changed = family == VERSION_COUNT;
+         if (!changed && !ModelLoader::dependencies_changed(probe_dependencies, changed))
+             throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot inspect model dependencies");
+@@ -103,6 +116,7 @@
+                         if (ends_with(name, "decoder.proj_out.weight") && tensor.ne[1] == 768)
+                             detected = VERSION_P_H3_IMAGE;
+                 }
++                validate_decoder(detected);
+                 const auto* definition = find_model_definition(detected);
+                 if (!definition)
+                     throw dgl::Error(SD_STATUS_UNSUPPORTED, "unsupported model family");
+@@ -138,13 +152,15 @@
+                 probe_dependencies = std::move(dependencies);
+                 LOG_INFO("Detected model family: %s (%s)", sd_version_name(family), std::filesystem::u8path(path).filename().u8string().c_str());
+             } catch (const dgl::Error&) {
+-                family = VERSION_COUNT;
++                if (!decoder_refused)
++                    family = VERSION_COUNT;
+                 throw;
+             } catch (const std::exception& error) {
+                 family = VERSION_COUNT;
+                 throw dgl::Error(SD_STATUS_LOAD_FAILED, error.what());
+             }
+         }
++        validate_decoder(family);
+         const auto* definition = find_model_definition(family);
+         if (!definition)
+             throw dgl::Error(SD_STATUS_UNSUPPORTED, "unsupported model family");
+diff --git a/src/api/api.cpp b/src/api/api.cpp
+--- a/src/api/api.cpp
++++ b/src/api/api.cpp
+@@ -99,6 +99,14 @@
+                          SD_STATUS_LOAD_FAILED);
+ }
+
 +void sd_dart_set_intrinsic_tiny_required(const void* engine, bool required);
- 
- #define NONE_STR "NONE"
- 
-@@ -719,7 +723,7 @@
-     }
++
++void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t* context) {
++    sd_dart_set_intrinsic_tiny_required(context->engine.get(), true);
++}
++
+ void sd_ctx_free(sd_ctx_t* context) {
++    if (context)
++        sd_dart_set_intrinsic_tiny_required(context->engine.get(), false);
+     delete context;
  }
- 
--sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
-+static sd_ctx_t* new_sd_ctx_with_decoder_policy(const sd_ctx_params_t* sd_ctx_params, bool intrinsic_tiny) {
-     sd_ctx_t* sd_ctx = (sd_ctx_t*)malloc(sizeof(sd_ctx_t));
-     if (sd_ctx == nullptr) {
-         return nullptr;
-@@ -731,7 +735,11 @@
-         return nullptr;
-     }
- 
-+    if (intrinsic_tiny) {
-+        sd_dart_set_intrinsic_tiny_required(sd_ctx->sd, true);
-+    }
-     if (!sd_ctx->sd->init(sd_ctx_params)) {
-+        sd_dart_set_intrinsic_tiny_required(sd_ctx->sd, false);
-         delete sd_ctx->sd;
-         sd_ctx->sd = nullptr;
-         free(sd_ctx);
-@@ -740,8 +748,31 @@
-     return sd_ctx;
- }
- 
-+sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
-+    return new_sd_ctx_with_decoder_policy(sd_ctx_params, false);
-+}
-+
-+sd_ctx_t* sd_dart_new_sd_ctx_intrinsic_tiny_impl(const sd_ctx_params_t* params) {
-+    return new_sd_ctx_with_decoder_policy(params, true);
-+}
-+
-+static bool decoder_policy_valid(const StableDiffusionGGML& sd) {
-+    if (!sd_dart_intrinsic_tiny_required(&sd)) {
-+        return true;
-+    }
-+    if ((sd.version == VERSION_SDXS_512_DS || sd.version == VERSION_SDXS_09) &&
-+        sd.config_ && sd.uses_tae() && !sd.tae_preview_only() &&
-+        strlen(SAFE_STR(sd.config_->params.vae_path)) == 0 &&
-+        strlen(SAFE_STR(sd.config_->params.taesd_path)) == 0) {
-+        return true;
-+    }
-+    LOG_ERROR("intrinsic tiny decoder policy v1 rejects the current decoder");
-+    return false;
-+}
-+
- void free_sd_ctx(sd_ctx_t* sd_ctx) {
-     if (sd_ctx->sd != nullptr) {
-+        sd_dart_set_intrinsic_tiny_required(sd_ctx->sd, false);
-         delete sd_ctx->sd;
-         sd_ctx->sd = nullptr;
-     }
-@@ -833,7 +864,7 @@
-     if (!result_out || !sd_ctx || !sd_ctx->sd || !params)
-         return false;
-     StableDiffusionGGML::ExecutionScope execution(*sd_ctx->sd);
--    if (!execution.ready)
-+    if (!execution.ready || !decoder_policy_valid(*sd_ctx->sd))
-         return false;
-     sd_image_t* images = nullptr;
-     int count          = 0;
-@@ -859,7 +890,7 @@
-     if (!result_out || !sd_ctx || !sd_ctx->sd || !params)
-         return false;
-     StableDiffusionGGML::ExecutionScope execution(*sd_ctx->sd);
--    if (!execution.ready)
-+    if (!execution.ready || !decoder_policy_valid(*sd_ctx->sd))
-         return false;
-     auto* result = static_cast<sd_video_generation_result_t*>(calloc(1, sizeof(sd_video_generation_result_t)));
-     if (!result)
---- a/src/pipeline/diffusion_engine.cpp
-+++ b/src/pipeline/diffusion_engine.cpp
-@@ -219,10 +219,31 @@
-     return candidate.refresh_files(false) && apply_model_update(std::move(candidate));
- }
- 
-+bool sd_dart_intrinsic_tiny_required(const void* engine);
-+
-+static bool intrinsic_tiny_candidate_allowed(const void* engine, SDVersion version,
-+                                             const sd_ctx_params_t* params) {
-+    if (!sd_dart_intrinsic_tiny_required(engine)) {
-+        return true;
-+    }
-+    if ((version == VERSION_SDXS_512_DS || version == VERSION_SDXS_09) && params &&
-+        strlen(SAFE_STR(params->vae_path)) == 0 && strlen(SAFE_STR(params->taesd_path)) == 0) {
-+        return true;
-+    }
-+    LOG_ERROR("intrinsic tiny decoder policy v1 rejects the updated model or external decoder");
-+    return false;
-+}
-+
- bool StableDiffusionGGML::apply_model_update(ModelLoader candidate,
-                                              std::unique_ptr<ModelConfig> next_config,
-                                              RunnerGroups groups) {
-     const SDVersion next_version = candidate.get_sd_version();
-+    const auto* decoder_config = next_config ? next_config.get() : config_.get();
-+    // Reject a changed family before runners, probes or weight placement.
-+    if (!intrinsic_tiny_candidate_allowed(this, next_version,
-+                                          decoder_config ? &decoder_config->params : nullptr)) {
-+        return false;
-+    }
-     if (next_version == VERSION_COUNT) {
-         LOG_ERROR("cannot identify updated diffusion model");
-         return false;
-@@ -978,6 +999,9 @@
-         LOG_INFO("Version: %s ", sd_version_name(version));
-     }
- 
-+    if (!intrinsic_tiny_candidate_allowed(this, version, &configuration->params)) {
-+        return false;
-+    }
-     if (auto_fit_enabled) {
-         if (!sd::backend_fit::derive_backend_specs(model_loader,
-                                                    sd_type_to_ggml_type(sd_ctx_params->wtype),

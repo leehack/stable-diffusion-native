@@ -7,11 +7,11 @@
 //
 // The model is one that `exit_teardown_runtime_test make-model` wrote, or an
 // FP8 copy of it: it holds its TAESD decoder, so it needs no VAE. <mode> is a
-// LoRA apply mode name: auto, immediately or at_runtime, and <rules> are
+// LoRA apply mode name: auto, merge or forward, and <rules> are
 // tensor type rules. Both commands print the log, which holds upstream's
 // auto-fit plan and LoRA apply mode warnings; `plan` only loads the model.
 
-#include "sd_dart_wrapper.h"
+#include "image_runtime_options.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -34,96 +34,58 @@ void print_log() {
     std::vector<char> text(4096);
     for (uint64_t sequence = 0;
          (sequence = sd_dart_log_read(sequence, text.data(), text.size(), nullptr, nullptr)) != 0;) {
-        std::printf("%s", text.data());
+        std::puts(text.data());
     }
 }
 
 int plan(const char* model, const char* backend, const char* mode) {
     sd_dart_log_enable();
-    sd_ctx_params_t context_params;
-    sd_ctx_params_init(&context_params);
-    context_params.model_path = model;
-    context_params.taesd_path = model;
-    context_params.backend    = backend;
-    if (mode != nullptr) {
-        context_params.lora_apply_mode = str_to_lora_apply_mode(mode);
-        if (context_params.lora_apply_mode == LORA_APPLY_MODE_COUNT) {
-            std::fprintf(stderr, "unknown LoRA apply mode %s\n", mode);
-            return 2;
-        }
-    }
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&context_params);
-    if (context != nullptr) {
-        sd_dart_exit_free(context);
-    }
-    return context != nullptr ? 0 : 3;
+    sd_dart_log_set_level(SD_LOG_VERBOSE);
+    auto options = image_test::context_options(model, backend, true);
+    if (mode)
+        image_test::require(sd_opt_set_string(options.get(), "lora_apply_mode", mode));
+    sd_ctx_t* context = nullptr;
+    const auto status = sd_dart_ctx_create_v2(options.get(), &context);
+    sd_dart_exit_free(context);
+    return status == SD_STATUS_OK ? 0 : 3;
 }
 
 int generate(const char* model, const char* backend, const char* output, const char* lora,
              const char* mode, const char* rules, const char* max_vram) {
     sd_dart_log_enable();
-    sd_ctx_params_t context_params;
-    sd_ctx_params_init(&context_params);
-    context_params.model_path        = model;
-    context_params.taesd_path        = model;
-    context_params.backend           = backend;
-    context_params.tensor_type_rules = rules != nullptr && rules[0] != '\0' ? rules : nullptr;
-    context_params.max_vram          = max_vram;
-    if (lora != nullptr) {
-        context_params.lora_apply_mode = str_to_lora_apply_mode(mode);
-        if (context_params.lora_apply_mode == LORA_APPLY_MODE_COUNT) {
-            std::fprintf(stderr, "unknown LoRA apply mode %s\n", mode);
-            return 2;
-        }
-    }
-    sd_ctx_t* context         = sd_dart_new_sd_ctx(&context_params);
-    if (context == nullptr) {
-        std::vector<char> error(4096);
-        sd_dart_last_error(error.data(), error.size());
-        std::fprintf(stderr, "load failed: %s\n", error.data());
+    auto context_options = image_test::context_options(model, backend, true);
+    if (rules && *rules)
+        image_test::require(sd_opt_set_string(context_options.get(), "tensor_type_rules", rules));
+    if (max_vram)
+        image_test::require(sd_opt_set_string(context_options.get(), "max_vram", max_vram));
+    if (lora)
+        image_test::require(sd_opt_set_string(context_options.get(), "lora_apply_mode", mode));
+    sd_ctx_t* context = nullptr;
+    if (sd_dart_ctx_create_v2(context_options.get(), &context) != SD_STATUS_OK) {
+        char error[4096];
+        sd_dart_last_error(error, sizeof(error));
+        std::fprintf(stderr, "load failed: %s\n", error);
         return 3;
     }
 
-    sd_img_gen_params_t params;
-    sd_img_gen_params_init(&params);
-    params.prompt                         = "a lighthouse";
-    params.negative_prompt                = "";
-    params.width                          = kImageSize;
-    params.height                         = kImageSize;
-    params.seed                           = 7;
-    params.sample_params.sample_steps     = 2;
-    params.sample_params.guidance.txt_cfg = 1.0f;
-    sd_lora_t adapter                     = {false, 1.0f, lora};
-    if (lora != nullptr) {
-        params.loras      = &adapter;
-        params.lora_count = 1;
+    auto options = image_test::image_options(kImageSize, 2);
+    if (lora) {
+        const sd_lora_t adapter{false, 1.0f, lora};
+        image_test::require(sd_opt_set_loras(options.get(), "loras", &adapter, 1));
     }
-    sd_image_t* images                    = nullptr;
-    int count                             = 0;
-    if (!sd_dart_generate_image(context, &params, &images, &count)) {
-        std::vector<char> error(4096);
-        sd_dart_last_error(error.data(), error.size());
-        std::fprintf(stderr, "generation failed: %s\n", error.data());
-        sd_dart_exit_free(context);
+    sd_result_t* raw_result = nullptr;
+    const auto status = sd_dart_generate_image_v2(context, options.get(), &raw_result);
+    image_test::Result result(raw_result, sd_result_free);
+    sd_dart_exit_free(context);
+    if (status != SD_STATUS_OK) {
+        char error[4096];
+        sd_dart_last_error(error, sizeof(error));
+        std::fprintf(stderr, "generation failed: %s\n", error);
         return 4;
     }
-    int status = 0;
-    if (images == nullptr || count != 1 || images[0].width != kImageSize ||
-        images[0].height != kImageSize || images[0].channel != 3) {
-        std::fprintf(stderr, "unexpected images\n");
-        status = 5;
-    } else {
-        const size_t bytes = static_cast<size_t>(kImageSize) * kImageSize * 3;
-        FILE* file         = std::fopen(output, "wb");
-        if (file == nullptr || std::fwrite(images[0].data, 1, bytes, file) != bytes ||
-            std::fclose(file) != 0) {
-            std::fprintf(stderr, "cannot write %s\n", output);
-            status = 6;
-        }
-    }
-    free_sd_images(images, count);
-    sd_dart_exit_free(context);
-    return status;
+    return sd_result_get_image_count(result.get()) == 1 &&
+                   image_test::write_rgb(sd_result_get_image(result.get(), 0), output, kImageSize)
+               ? 0 : 5;
 }
 
 }  // namespace

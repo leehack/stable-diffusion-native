@@ -3,10 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 // Native side of tests/dart/exit_teardown.dart, linked against a built
-// runtime: it fills in the parameter structs, so that the harness can call
-// the runtime's own functions without mirroring those structs in Dart.
+// runtime: it initializes opaque options for the harness.
 
-#include "sd_dart_wrapper.h"
+#include "image_runtime_options.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -42,28 +41,14 @@ PROBE_API void probe_quiet(void) {
     sd_dart_exit_set_wait_ms(120000, 120000);
 }
 
-// `default` lets the runtime pick its device. Never freed.
-PROBE_API sd_ctx_params_t* probe_context_params(const char* model, const char* backend) {
-    auto* params = static_cast<sd_ctx_params_t*>(malloc(sizeof(sd_ctx_params_t)));
-    sd_ctx_params_init(params);
-    params->model_path = model;
-    params->taesd_path = holds_taesd(model) ? model : nullptr;
-    params->backend    = std::strcmp(backend, "default") == 0 ? nullptr : backend;
-    params->eager_load = true;
-    return params;
+PROBE_API sd_ctx_opt_t* probe_context_options(const char* model, const char* backend) {
+    auto options = image_test::context_options(model, backend, holds_taesd(model));
+    image_test::require(sd_opt_set_bool(options.get(), "eager_load", true));
+    return options.release();
 }
 
-PROBE_API sd_img_gen_params_t* probe_generation_params(int steps, int size) {
-    auto* params = static_cast<sd_img_gen_params_t*>(malloc(sizeof(sd_img_gen_params_t)));
-    sd_img_gen_params_init(params);
-    params->prompt                         = "a lighthouse";
-    params->negative_prompt                = "";
-    params->width                          = size;
-    params->height                         = size;
-    params->seed                           = 7;
-    params->sample_params.sample_steps     = steps;
-    params->sample_params.guidance.txt_cfg = 1.0f;
-    return params;
+PROBE_API sd_img_gen_opt_t* probe_generation_options(int steps, int size) {
+    return image_test::image_options(size, steps).release();
 }
 
 // Registered by the host harness before creating any context. This callback

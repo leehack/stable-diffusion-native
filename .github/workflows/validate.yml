@@ -219,9 +219,11 @@ jobs:
           path: windows-load-check/
           if-no-files-found: error
           retention-days: 7
-      - name: Check the context defaults and conversion ABI
+      - name: Check opaque runtime ABI and guarded context creation
         if: runner.os != 'Windows' && matrix.smoke
-        run: python3 -m unittest discover -s tests -p test_runtime_api.py -v
+        run: |
+          python3 -m unittest discover -s tests -p test_runtime_api.py -v
+          python3 -m unittest discover -s tests -p test_context_create_runtime.py -v
         env:
           SD_RUNTIME_API_TARGET: ${{ matrix.target }}
           SD_REQUIRE_RUNTIME: "1"
@@ -294,9 +296,11 @@ jobs:
         if: matrix.first == 'macos-arm64'
         shell: bash
         run: python tools/smoke_test.py macos-arm64 --expect-device CPU
-      - name: Check the context defaults and conversion ABI
+      - name: Check opaque runtime ABI and guarded context creation
         if: matrix.first == 'macos-arm64'
-        run: python3 -m unittest discover -s tests -p test_runtime_api.py -v
+        run: |
+          python3 -m unittest discover -s tests -p test_runtime_api.py -v
+          python3 -m unittest discover -s tests -p test_context_create_runtime.py -v
         env:
           SD_RUNTIME_API_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"

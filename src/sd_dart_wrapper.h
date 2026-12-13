@@ -9,7 +9,7 @@ extern "C" {
 
 // Progress for callers that cannot give stable-diffusion.cpp a callback.
 //
-// sd_set_progress_callback() calls back on the thread that is loading or
+// Upstream progress callbacks run on the thread that is loading or
 // generating, for as long as that call runs. A callback into a managed
 // runtime, such as a Dart NativeCallable, cannot be made safe there: the
 // runtime may already be shutting down, and waiting for a call in flight can
@@ -26,14 +26,9 @@ typedef struct {
     float time;
 } sd_dart_progress_t;
 
-// Records progress instead of printing progress bars to stdout, for every
-// later call in the process, loads included. Idempotent, and when it returns
-// the recorder is registered whichever thread registered it.
-//
-// The first call registers the recorder with sd_set_progress_callback(),
-// which is not synchronized: make it before another thread starts a load or
-// generation. Do not call sd_set_progress_callback() afterwards; it replaces
-// the recorder, and this function does not register it again.
+// Enables recording sampling progress for contexts subsequently created by
+// sd_dart_ctx_create_v2() and sd_dart_ctx_create_intrinsic_tiny_v2(). Call
+// before creating the context. Idempotent.
 SD_API void sd_dart_progress_enable(void);
 
 // Copies the reports whose sequence is greater than `after` into `reports`,
@@ -55,8 +50,7 @@ SD_API void sd_dart_progress_enable(void);
 // waits for a reporting thread and copies at most `capacity` + 4 reports, so
 // it is safe as a Dart leaf call.
 //
-// Reports are process-wide, as upstream's callback is: every context's loads
-// and generations go into the one sequence, and a report does not say which
+// Reports from all registered contexts go into one sequence. A report does not say which
 // call made it. To follow one call, ask for `latest` before starting it and
 // read from there.
 SD_API size_t sd_dart_progress_read(uint64_t after,
@@ -87,7 +81,7 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // quick_exit() and _exit() run nothing. Apple automatic teardown and explicit
 // sd_dart_exit_teardown() on every platform are unchanged.
 //
-// Objects are tracked by sd_dart_new_sd_ctx(), before it returns, and by
+// Objects are tracked by sd_dart_ctx_create_v2(), before it returns, and by
 // sd_dart_exit_track().
 //
 // Teardown asks every tracked context to cancel its generation, waits a
@@ -98,17 +92,17 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // time a thread gets for the short calls that follow a call in flight. It
 // does not wait at all when nothing is tracked and no call in flight is
 // creating or freeing a tracked object or querying the devices:
-// sd_dart_new_sd_ctx(), sd_dart_exit_free(), sd_dart_gpu_device_count() and
+// sd_dart_ctx_create_v2(), sd_dart_exit_free(), sd_dart_gpu_device_count() and
 // sd_dart_gpu_device_memory() are waited for whatever the registry holds.
 //
-// A call in flight is the time a thread spends inside sd_dart_new_sd_ctx(),
-// sd_dart_generate_image(), sd_dart_exit_free(), sd_dart_gpu_device_count()
+// A call in flight is the time a thread spends inside sd_dart_ctx_create_v2(),
+// sd_dart_generate_image_v2(), sd_dart_exit_free(), sd_dart_gpu_device_count()
 // or sd_dart_gpu_device_memory(), or between sd_dart_exit_call_begin() and
 // sd_dart_exit_call_end().
 //
 // The wait ends when the calls do, and it has two bounds:
 // - 15 s while a load, a generation or a device query is in flight, that is
-//   sd_dart_new_sd_ctx(), sd_dart_generate_image(),
+//   sd_dart_ctx_create_v2(), sd_dart_generate_image_v2(),
 //   sd_dart_gpu_device_count() or sd_dart_gpu_device_memory(). The first
 //   device query initializes the device, as a load otherwise does; a later
 //   one returns within microseconds. stable-diffusion.cpp
@@ -138,9 +132,9 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // allows a thread 250 ms after its last call in flight to finish what follows
 // it, which covers short calls such as sd_get_model_version_name() after a
 // load. A longer call on a tracked context that is not a call in flight, such
-// as generate_image() or generate_video(), is a use after free wherever
+// as sd_generate_image() or sd_generate_video(), is a use after free wherever
 // teardown frees, also where exiting with the context alive was harmless.
-// Contexts created by new_sd_ctx() are not tracked, and exiting with one
+// Contexts created by sd_ctx_create() are not tracked, and exiting with one
 // alive behaves as it did before this registry existed, except that on Linux
 // exit() no longer destroys the statics of the library under a thread that
 // is using one.
@@ -173,7 +167,7 @@ SD_API bool sd_dart_exit_track(void* object, void (*free_fn)(void*), int32_t sta
 SD_API bool sd_dart_exit_untrack(void* object);
 
 // Stops tracking `object` and frees it with the function it was tracked with:
-// free_sd_ctx() for a context from sd_dart_new_sd_ctx(). Does nothing when
+// sd_ctx_free() for a context from sd_dart_ctx_create_v2(). Does nothing when
 // `object` is not tracked, so each tracked object is freed once, whether by
 // this call or by teardown. Usable as a Dart NativeFinalizer callback. Blocks
 // after teardown.
@@ -206,80 +200,44 @@ SD_API void sd_dart_exit_set_wait_ms(int32_t wait_ms, int32_t work_wait_ms);
 // isolates.
 SD_API void sd_dart_exit_teardown(void);
 
-// Returns NULL with sd_dart_last_error() when max_vram is nonempty and
-// auto_fit is false or params_backend is nonempty (which disables auto-fit),
-// or when auto_fit uses an integrated-only default GPU
-// without an explicit backend. The pinned upstream can abort in these cases.
-// Safe loads still require sufficient device memory; raw new_sd_ctx() is not
-// guarded by this wrapper.
-//
-// new_sd_ctx() that tracks the context in the CONTEXT stage before it
-// returns. Free the context with sd_dart_exit_free(). A load cannot be
-// cancelled: teardown waits for it, with the longer bound. Blocks after
-// teardown.
-//
-// In a library built with Metal, the Apple targets, the context runs CFG
-// unbatched whatever sd_ctx_params_t.batched_cfg says, also on the CPU:
-// ggml-metal's group normalization leaves every batch item after the first
-// unwritten (leejet/stable-diffusion.cpp#2149), and the image a batched CFG
-// step then returns is wrong without any error. The caller's parameters are
-// not modified.
-SD_API sd_ctx_t* sd_dart_new_sd_ctx(const sd_ctx_params_t* sd_ctx_params);
+// Prepares diffusion, text encoders, decoder and configured ControlNet in a
+// tracked call. With eager_load it also reads their weights. LoRAs, optional
+// adapters, embeddings, a high-noise expert and preview-only TAESD stay lazy.
+// run_once releases the prepared components and builds them again on use.
+// A nonempty max_vram requires auto_fit, no params_backend and an explicit
+// backend on an integrated-only GPU. Metal builds force unbatched CFG.
+// On failure, clears ctx_out and records a diagnostic in sd_dart_last_error().
+// Free a returned context with sd_dart_exit_free(). Blocks after teardown.
+SD_API sd_status_t sd_dart_ctx_create_v2(const sd_ctx_opt_t* options, sd_ctx_t** ctx_out);
 
-// Version 1 of the persistent intrinsic tiny-decoder policy. Like
-// sd_dart_new_sd_ctx(), but requires an intrinsic SDXS (512-DS or 09) decoder
-// and no external VAE/TAE. Rejected before load-time decoder probes. Every
-// automatic refresh validates the candidate under the context execution lock
-// before rebuilding runners, and image/video generation validates it again
-// after refresh. A later source replacement cannot select a full VAE.
-// Returns null on policy refusal; use sd_dart_last_error() for the reason.
-// Free a returned context with sd_dart_exit_free(). Old runtimes without this
-// export cannot enforce the policy.
-SD_API sd_ctx_t* sd_dart_new_sd_ctx_intrinsic_tiny_v1(const sd_ctx_params_t* sd_ctx_params);
+// As above, requiring intrinsic SDXS decoding with no external VAE or TAESD.
+// The policy also applies on model refresh and replacement.
+SD_API sd_status_t sd_dart_ctx_create_intrinsic_tiny_v2(const sd_ctx_opt_t* options,
+                                                       sd_ctx_t** ctx_out);
 
-// generate_image() as a call in flight. Enables native log recording and
-// returns false if Metal reports a failed command buffer, even if upstream
-// returns success. Returns the images as an array of `*num_images_out` that
-// the caller frees with free_sd_images(); upstream's per-image
-// generation_info, which holds the prompts and model paths, is freed here.
-// A null `images_out` frees the images too. On failure, frees the returned
-// batch and clears both outputs. A tracked context with a backend failure
-// rejects later generations: free it with sd_dart_exit_free() and load a new
-// context. Concurrent calls conservatively fail together when a backend
-// failure overlaps them, since upstream's log callback does not identify a
-// context. Do not replace that callback after enabling the wrapper recorder.
-// Teardown cancels it with SD_CANCEL_ALL, which stable-diffusion.cpp
-// honors before a sampling step and before the decode of each image, and
-// waits for it with the longer bound. Blocks after teardown.
-SD_API bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
-                                   const sd_img_gen_params_t* sd_img_gen_params,
-                                   sd_image_t** images_out,
-                                   int* num_images_out);
+// Whether create prepared a ControlNet. Returns false for an untracked or
+// freed context. Reads only the wrapper registry.
+SD_API bool sd_dart_ctx_has_control_net_v2(const sd_ctx_t* ctx);
 
-// Version 1 of the required-LoRA contract. Like sd_dart_generate_image(), but
-// every LoRA in `sd_img_gen_params->loras` must take part: the call fails, with
-// no images, when one cannot be registered or loaded, has no tensor for any
-// model component the apply mode reaches, or applied no tensor to a compatible
-// model weight (its tensors match no model tensor, or only incompatible
-// shapes). stable-diffusion.cpp only warns in those cases and generates
-// without the LoRA. sd_dart_last_error() names the LoRA's path. A LoRA that
-// applied some of its tensors passes, also at multiplier 0. A LoRA that cannot
-// be registered fails before sampling, and so does one that at runtime fails
-// to load or has no tensors. Applied immediately, one that fails to load, has
-// no tensors or matches nothing fails after the generation, whose progress
-// reports are then already recorded. A LoRA or model file replaced in place
-// is checked again on the next call. Without
-// LoRAs it is sd_dart_generate_image(). A context can switch between the two
-// calls with the same LoRAs without applying them again. Old runtimes without
-// this export cannot enforce the contract.
-SD_API bool sd_dart_generate_image_required_loras_v1(sd_ctx_t* sd_ctx,
-                                                     const sd_img_gen_params_t* sd_img_gen_params,
-                                                     sd_image_t** images_out,
-                                                     int* num_images_out);
+// Generates inside a tracked call. The caller owns the result and frees it
+// with sd_result_free(). The result is independent of the context and options.
+// Failure clears result_out. A Metal command-buffer failure also poisons the
+// context: free it and create a new one before generating again. Concurrent
+// generations overlapping a backend failure are conservatively refused.
+SD_API sd_status_t sd_dart_generate_image_v2(sd_ctx_t* ctx,
+                                            const sd_img_gen_opt_t* options,
+                                            sd_result_t** result_out);
+
+// As above, but fails when any requested LoRA changes no weight, including
+// high-noise LoRAs that image generation would skip. The diagnostic names
+// the required LoRA. Unsupported with run_once.
+SD_API sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* ctx,
+                                                           const sd_img_gen_opt_t* options,
+                                                           sd_result_t** result_out);
 
 // sd_cancel_generation() for a tracked context, callable from any thread while
 // another one generates. Does nothing when `sd_ctx` is not tracked: one that
-// sd_dart_exit_free() or teardown already freed, or one from new_sd_ctx().
+// sd_dart_exit_free() or teardown already freed, or one from sd_ctx_create().
 // Never blocks, also after teardown.
 SD_API void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode);
 
@@ -309,8 +267,8 @@ SD_API void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mo
 //
 // `free_bytes` is what the device has free now, not what is left once the
 // loaded contexts are in use. stable-diffusion.cpp moves a context's weights
-// to the device when they are first used, unless sd_ctx_params_t.eager_load
-// is set: without it `free_bytes` is the same after sd_dart_new_sd_ctx() as
+// to the device when they are first used, unless the eager_load context option
+// is set: without it `free_bytes` is the same after sd_dart_ctx_create_v2() as
 // before and drops with the first generation, with it at the load (SDXS on
 // Metal: by 650 MiB either way). What a generation computes in is allocated
 // while it runs. Upstream's API reports neither what a context will take nor
@@ -357,7 +315,7 @@ enum sd_dart_gpu_device_type {
 };
 
 enum {
-    // The device stable-diffusion.cpp uses when sd_ctx_params_t.backend names
+    // The device stable-diffusion.cpp uses when the backend context option names
     // none: the first discrete GPU, or else the first integrated one. The
     // SD_VK_DEVICE environment variable, with which upstream uses the Vulkan
     // device of that number for such a context if it initializes, is not
@@ -370,7 +328,7 @@ typedef struct {
     uint64_t free_bytes;
     // An sd_dart_gpu_device_type.
     int32_t type;
-    // The device name of sd_list_devices(), which sd_ctx_params_t.backend
+    // The device name of sd_list_devices(), which the backend context option
     // accepts, such as "Vulkan0" or "MTL0", and its description. Both are
     // NUL-terminated and cut to fit.
     char name[64];
@@ -403,7 +361,7 @@ SD_API int32_t sd_dart_gpu_device_memory(int32_t device_index, sd_dart_gpu_devic
 // The threshold is 2^26 elements in a library built with Metal for iOS and 0,
 // which installs nothing, elsewhere. It is read on every node, so a change
 // takes effect at once, but the callback is installed by the next
-// sd_dart_new_sd_ctx() or sd_dart_generate_image() that finds a nonzero
+// sd_dart_ctx_create_v2() or sd_dart_generate_image_v2() that finds a nonzero
 // threshold and stays installed: a threshold of 0 afterwards cuts nothing.
 // The callback is upstream's only one and replaces another, such as importance
 // matrix collection. Upstream does not use it with several devices.
@@ -497,8 +455,8 @@ SD_API uint64_t sd_dart_log_read(uint64_t after, char* text, size_t capacity, in
 SD_API uint64_t sd_dart_log_dropped(void);
 
 // Copies the SD_LOG_ERROR messages that were recorded, by any thread, while
-// the calling thread's most recent sd_dart_new_sd_ctx() or
-// sd_dart_generate_image() ran: the reason stable-diffusion.cpp gave for a
+// the calling thread's most recent sd_dart_ctx_create_v2() or
+// sd_dart_generate_image_v2() ran: the reason stable-diffusion.cpp gave for a
 // call that failed. They are joined by '\n', oldest first, and terminated; at
 // most `capacity` - 1 bytes are copied, ending between two UTF-8 sequences.
 // Returns the bytes of the whole text, 0 when that call logged no error, when

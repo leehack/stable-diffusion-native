@@ -1,11 +1,4 @@
-"""Generates with required LoRAs through sd_dart_generate_image_required_loras_v1().
-
-stable-diffusion.cpp warns and generates without a LoRA it cannot register or
-load, one with no tensor for any model component, and one none of whose
-tensors changes a model weight. `patches/lora_required_v1.patch` fails the
-required-LoRA export instead, with the LoRA's path in sd_dart_last_error(), in
-both apply modes. Each case runs the plain export too, which still generates:
-the control that the runtime skipped the LoRA rather than failed on it.
+"""Exercises the opaque required-LoRA contract against both apply modes.
 
 The model is the 12 MB PixArt model `exit_teardown_runtime_test make-model`
 writes, with the fixed weights `test_fp8_runtime.py` gives it. Nothing is
@@ -28,12 +21,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import test_fp8_runtime as fixtures
+from tests import test_fp8_runtime as fixtures
 
 REPO_ROOT = fixtures.REPO_ROOT
 build = fixtures.build
 PROBE = REPO_ROOT / "tests" / "native" / "lora_required_runtime_test.cpp"
-MODES = ("at_runtime", "immediately")
+MODES = ("forward", "merge")
 
 
 class LoraRequiredRuntimeTest(unittest.TestCase):
@@ -104,6 +97,18 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         data = cls.loras["linear"].read_bytes()
         cls.loras["truncated"].write_bytes(data[:len(data) - 16])
 
+        unmatched_te = work / "unmatched-te.safetensors"
+        fixtures.write_lora(unmatched_te, "text_encoders.t5xxl.transformer.no_such_layer", te_shape, "F16")
+        entries, blobs = {}, {}
+        for part in (cls.loras["linear"], unmatched_te):
+            header, data = fixtures.read_safetensors(part)
+            for name, tensor in header.items():
+                start, end = tensor["data_offsets"]
+                entries[name] = tensor
+                blobs[name] = data[start:end]
+        cls.loras["mixed"] = work / "mixed.safetensors"
+        fixtures.write_safetensors(cls.loras["mixed"], entries, blobs)
+
     @classmethod
     def tearDownClass(cls) -> None:
         if hasattr(cls, "directory"):
@@ -123,7 +128,8 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         for n in range(len(calls)):
             Path(f"{output}.{n}").unlink(missing_ok=True)
         command = [str(self.probe), str(model or self.model), "CPU", mode, calls, str(output),
-                   *(str(self.loras[name]) for name in loras)]
+                   *(f"high:{self.loras[name[5:]]}" if name.startswith("high:") else str(self.loras[name])
+                     for name in loras)]
         env = dict(os.environ)
         if replacement is not None:
             env["SD_LORA_REPLACEMENT"] = str(self.loras[replacement])
@@ -138,17 +144,14 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         return lines, images, result.stdout
 
     def assert_mode(self, mode: str, log: str) -> None:
-        """A fallback would turn an `immediately` case into a second `at_runtime` one."""
-        applied = f"apply lora {'immediately' if mode == 'immediately' else 'at runtime'}"
-        self.assertIn(applied, log, mode)
-        self.assertNotIn(fixtures.FALLBACK_WARNING, log, mode)
+        self.assertIn(f"LoRA apply mode: {mode}", log)
 
     def assert_ok(self, line: str, n: int, what: str, log: str) -> None:
         self.assertEqual(f"call {n} ok", line, f"{what}:\n{log[-4000:]}")
 
     def assert_refused(self, line: str, n: int, lora: str, what: str, log: str) -> None:
         self.assertTrue(line.startswith(f"call {n} failed: "), f"{what}:\n{log[-4000:]}")
-        self.assertIn(str(self.loras[lora]), line, what)
+        self.assertIn(f"required LoRA '{self.loras[lora]}'", line, what)
 
     def test_a_lora_that_applies_passes(self) -> None:
         for mode in MODES:
@@ -161,35 +164,74 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                     self.assert_mode(mode, log)
                     fixtures.RuntimeTestCase.assert_matches(self, images[0], images[1], what)
 
-    def test_a_tae_lora_counts_where_upstream_applies_it(self) -> None:
-        # Upstream merges a TAESD LoRA into the weights immediately, and applies
-        # none to the TAESD at runtime.
-        (immediately,), _, log = self.run_calls("immediately", "r", "tae")
-        self.assert_ok(immediately, 0, "tae LoRA immediately", log)
-        self.assert_mode("immediately", log)
-        (at_runtime,), _, log = self.run_calls("at_runtime", "r", "tae")
-        self.assert_refused(at_runtime, 0, "tae", "tae LoRA at_runtime", log)
-
-    def test_a_lora_that_changes_nothing_fails_only_when_required(self) -> None:
+    def test_a_tae_only_lora_is_refused_in_every_mode(self) -> None:
         for mode in MODES:
-            for lora in ("missing", "truncated", "bad-alpha", "no-tensors", "unmatched", "incompatible"):
-                with self.subTest(mode=mode, lora=lora):
-                    what = f"{lora} LoRA {mode}"
-                    (plain, required), _, log = self.run_calls(mode, "pr", lora)
-                    self.assert_ok(plain, 0, f"{what} (upstream skips it)", log)
-                    self.assert_refused(required, 1, lora, what, log)
+            with self.subTest(mode=mode):
+                (plain, required), _, log = self.run_calls(mode, "pr", "tae")
+                self.assertTrue(plain.startswith("call 0 failed:"), log)
+                self.assert_refused(required, 1, "tae", mode, log)
 
-    def test_a_lora_without_tensors_is_refused_before_sampling(self) -> None:
-        # Applied immediately, a LoRA is loaded and matched to the weights as
-        # each component loads, so one that loads or matches nothing fails at
-        # the end.
-        cases = [(mode, lora) for mode in MODES for lora in ("missing", "truncated")]
-        cases += [("at_runtime", "bad-alpha"), ("at_runtime", "no-tensors")]
-        for mode, lora in cases:
-            with self.subTest(mode=mode, lora=lora):
-                (line,), _, log = self.run_calls(mode, "r", lora)
-                self.assert_refused(line, 0, lora, f"{lora} LoRA {mode}", log)
-                self.assertNotIn("sampling completed", log, f"{lora} LoRA {mode}")
+    def test_upstream_refuses_unusable_loras_in_both_exports(self) -> None:
+        for mode in MODES:
+            for lora in ("missing", "truncated", "bad-alpha", "no-tensors", "unmatched"):
+                with self.subTest(mode=mode, lora=lora):
+                    (plain, required), _, log = self.run_calls(mode, "pr", lora)
+                    self.assertTrue(plain.startswith("call 0 failed:"), log)
+                    self.assert_refused(required, 1, lora, mode, log)
+                    self.assertNotIn("sampling completed", log)
+
+    def test_shape_incompatible_lora_fails_only_when_required(self) -> None:
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                (plain, required), _, log = self.run_calls(mode, "pr", "incompatible")
+                self.assert_ok(plain, 0, mode, log)
+                self.assert_refused(required, 1, "incompatible", mode, log)
+
+    def test_high_noise_lora_fails_only_when_required(self) -> None:
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                (plain, required), _, log = self.run_calls(mode, "pr", "high:linear")
+                self.assert_ok(plain, 0, mode, log)
+                self.assert_refused(required, 1, "linear", mode, log)
+                self.assertIn("high-noise", required)
+
+    def test_adapter_matching_only_one_component_is_refused_in_both_exports(self) -> None:
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                (plain, required), _, log = self.run_calls(mode, "pr", "mixed")
+                self.assertTrue(plain.startswith("call 0 failed:"), log)
+                self.assert_refused(required, 1, "mixed", mode, log)
+
+    def test_merge_alias(self) -> None:
+        (line,), _, log = self.run_calls("immediately", "r", "linear")
+        self.assert_ok(line, 0, "deprecated immediately spelling", log)
+        self.assert_mode("merge", log)
+
+    def test_required_lora_after_unloading_models(self) -> None:
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                (first, unload, second), images, log = self.run_calls(mode, "rur", "linear")
+                self.assert_ok(first, 0, mode, log)
+                self.assertEqual("call 1 unloaded", unload)
+                self.assert_ok(second, 2, mode, log)
+                fixtures.RuntimeTestCase.assert_matches(self, images[0], images[2], mode)
+
+    def test_required_refusal_names_long_caller_spelling(self) -> None:
+        source = self.loras["unmatched"]
+        work = Path(self.directory.name)
+        target = work / ("a" * 190)
+        padding = 465 - len(os.fsencode(target / "alias" / source.name)) - 1
+        target /= "b" * padding
+        target.mkdir(parents=True)
+        alias = target / "alias"
+        alias.symlink_to(work, target_is_directory=True)
+        requested = alias / source.name
+        self.assertEqual(465, len(os.fsencode(requested)))
+        self.loras["caller-spelling"] = requested
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                (line,), _, log = self.run_calls(mode, "r", "caller-spelling")
+                self.assert_refused(line, 0, "caller-spelling", mode, log)
 
     def test_the_lora_that_changes_nothing_is_named(self) -> None:
         for mode in MODES:
@@ -241,7 +283,7 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
                     model = Path(self.directory.name) / f"model-{mode}-{replacement}.safetensors"
                     model.write_bytes(self.model.read_bytes())
                     (first, _, second, plain), _, log = self.run_calls(
-                        mode, "rmrp", "linear", model=model, model_replacement=replacement)
+                        mode, "rmrn", "linear", model=model, model_replacement=replacement)
                     what = f"{mode} model replaced by {replacement}"
                     self.assert_ok(first, 0, what, log)
                     if refused:
@@ -256,14 +298,14 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         for mode in MODES:
             for lora in ("bad-alpha", "no-tensors"):
                 with self.subTest(mode=mode, lora=lora):
-                    (refused, plain), _, log = self.run_calls(mode, "rp", lora)
+                    (refused, plain), _, log = self.run_calls(mode, "rn", lora)
                     self.assert_refused(refused, 0, lora, f"{lora} LoRA {mode}", log)
                     self.assert_ok(plain, 1, f"{lora} LoRA {mode}", log)
 
     def test_a_failed_generation_leaves_the_context_usable(self) -> None:
         for mode in MODES:
             with self.subTest(mode=mode):
-                (refused, plain), _, log = self.run_calls(mode, "rp", "missing")
+                (refused, plain), _, log = self.run_calls(mode, "rn", "missing")
                 self.assert_refused(refused, 0, "missing", mode, log)
                 self.assert_ok(plain, 1, mode, log)
 

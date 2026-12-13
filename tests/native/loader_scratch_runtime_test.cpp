@@ -9,7 +9,7 @@
 // use too, so a loader that takes its tensor-sized scratch from the heap shows
 // up as `WORKER_NEW <bytes>`.
 
-#include "sd_dart_wrapper.h"
+#include "image_runtime_options.h"
 
 #include <atomic>
 #include <cstdio>
@@ -66,41 +66,21 @@ int fail(const char* what) {
 
 int run(const char* model, const char* backend, const char* output) {
     sd_dart_log_enable();
-    sd_ctx_params_t context_params;
-    sd_ctx_params_init(&context_params);
-    context_params.model_path = model;
-    context_params.taesd_path = model;
-    context_params.backend    = backend;
-    context_params.n_threads  = 1;  // deterministic VM-region observations
-    sd_ctx_t* context         = sd_dart_new_sd_ctx(&context_params);
-    if (context == nullptr) {
+    auto context_options = image_test::context_options(model, backend, true);
+    image_test::require(sd_opt_set_int(context_options.get(), "n_threads", 1));
+    sd_ctx_t* context = nullptr;
+    if (sd_dart_ctx_create_v2(context_options.get(), &context) != SD_STATUS_OK)
         return fail("load failed");
-    }
-    sd_img_gen_params_t params;
-    sd_img_gen_params_init(&params);
-    params.prompt                         = "a lighthouse";
-    params.negative_prompt                = "";
-    params.width                          = 64;
-    params.height                         = 64;
-    params.seed                           = 7;
-    params.sample_params.sample_steps     = 1;
-    params.sample_params.guidance.txt_cfg = 1.0f;
-    sd_image_t* images                    = nullptr;
-    int generated                         = 0;
-    const bool ok                         = sd_dart_generate_image(context, &params, &images, &generated);
-    if (ok) {
-        if (generated != 1) return fail("unexpected image count");
-        FILE* file = std::fopen(output, "wb");
-        const size_t bytes = static_cast<size_t>(images[0].width) * images[0].height * images[0].channel;
-        if (file == nullptr || std::fwrite(images[0].data, 1, bytes, file) != bytes || std::fclose(file) != 0) {
-            return fail("cannot write image");
-        }
-        free_sd_images(images, generated);
-    }
+    auto options = image_test::image_options(64, 1);
+    sd_result_t* raw_result = nullptr;
+    const auto status = sd_dart_generate_image_v2(context, options.get(), &raw_result);
+    image_test::Result result(raw_result, sd_result_free);
     sd_dart_exit_free(context);
-    if (!ok) {
+    if (status != SD_STATUS_OK)
         return fail("generation failed");
-    }
+    if (sd_result_get_image_count(result.get()) != 1 ||
+        !image_test::write_rgb(sd_result_get_image(result.get(), 0), output, 64))
+        return fail("cannot write image");
     std::printf("WORKER_NEW %zu\n", largest_worker_new.load());
     sd_test_vm_report();
     return 0;

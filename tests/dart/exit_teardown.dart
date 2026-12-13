@@ -19,10 +19,10 @@
 //                    only one, and calls C exit() the given number of
 //                    microseconds later: a quit that races a dispose
 //
-// With api `tracked` the harness calls sd_dart_new_sd_ctx,
-// sd_dart_generate_image and sd_dart_exit_free, and the process must exit
-// with code 0. With api `raw` it calls new_sd_ctx, generate_image and
-// free_sd_ctx: the control, which aborts in ggml-metal where Metal residency
+// With api `tracked` the harness calls sd_dart_ctx_create_v2,
+// sd_dart_generate_image_v2 and sd_dart_exit_free, and the process must exit
+// with code 0. With api `raw` it calls sd_ctx_create, sd_generate_image and
+// sd_ctx_free: the control, which aborts in ggml-metal where Metal residency
 // sets are live.
 //
 // Either way the library records the runtime's log messages, and the main
@@ -33,19 +33,18 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
-typedef LoadNative = Pointer<Void> Function(Pointer<Void>);
+typedef LoadNative = Int Function(Pointer<Void>, Pointer<Pointer<Void>>);
+typedef LoadDart = int Function(Pointer<Void>, Pointer<Pointer<Void>>);
 typedef ParamsNative = Pointer<Void> Function(Pointer<Void>, Pointer<Void>);
-typedef GenerateNative = Bool Function(
+typedef GenerateNative = Int Function(
   Pointer<Void>,
   Pointer<Void>,
   Pointer<Pointer<Void>>,
-  Pointer<Int>,
 );
-typedef GenerateDart = bool Function(
+typedef GenerateDart = int Function(
   Pointer<Void>,
   Pointer<Void>,
   Pointer<Pointer<Void>>,
-  Pointer<Int>,
 );
 typedef LogReadNative = Uint64 Function(
   Uint64,
@@ -65,13 +64,14 @@ typedef LogReadDart = int Function(
 const logTextSize = 4096;
 
 final class Runtime {
-  final Pointer<Void> Function(Pointer<Void>) load;
+  final LoadDart load;
   final void Function(Pointer<Void>) free;
   final GenerateDart generate;
   final Pointer<Void> contextParams;
   final Pointer<Void> generationParams;
-  final Pointer<Pointer<Void>> imagesOut;
-  final Pointer<Int> countOut;
+  final Pointer<Pointer<Void>> output;
+  final void Function(Pointer<Void>) freeOptions;
+  final void Function(Pointer<Void>) freeResult;
   final LogReadDart readLog;
   final Pointer<Void> logText;
   int logSequence = 0;
@@ -82,8 +82,9 @@ final class Runtime {
     this.generate,
     this.contextParams,
     this.generationParams,
-    this.imagesOut,
-    this.countOut,
+    this.output,
+    this.freeOptions,
+    this.freeResult,
     this.readLog,
     this.logText,
   );
@@ -109,26 +110,33 @@ final class Runtime {
 
     probe.lookupFunction<Void Function(), void Function()>('probe_quiet')();
     return Runtime._(
-      runtime.lookupFunction<LoadNative, Pointer<Void> Function(Pointer<Void>)>(
-        tracked ? 'sd_dart_new_sd_ctx' : 'new_sd_ctx',
+      runtime.lookupFunction<LoadNative, LoadDart>(
+        tracked ? 'sd_dart_ctx_create_v2' : 'sd_ctx_create',
       ),
       runtime.lookupFunction<
         Void Function(Pointer<Void>),
         void Function(Pointer<Void>)
-      >(tracked ? 'sd_dart_exit_free' : 'free_sd_ctx'),
+      >(tracked ? 'sd_dart_exit_free' : 'sd_ctx_free'),
       runtime.lookupFunction<GenerateNative, GenerateDart>(
-        tracked ? 'sd_dart_generate_image' : 'generate_image',
+        tracked ? 'sd_dart_generate_image_v2' : 'sd_generate_image',
       ),
-      probe.lookupFunction<ParamsNative, ParamsNative>('probe_context_params')(
+      probe.lookupFunction<ParamsNative, ParamsNative>('probe_context_options')(
         native(model),
         native(backend),
       ),
       probe.lookupFunction<
         Pointer<Void> Function(Int, Int),
         Pointer<Void> Function(int, int)
-      >('probe_generation_params')(40, int.parse(size)),
+      >('probe_generation_options')(40, int.parse(size)),
       malloc(sizeOf<Pointer<Void>>()).cast(),
-      malloc(sizeOf<Int>()).cast(),
+      runtime.lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('sd_opt_free'),
+      runtime.lookupFunction<
+        Void Function(Pointer<Void>),
+        void Function(Pointer<Void>)
+      >('sd_result_free'),
       runtime.lookupFunction<LogReadNative, LogReadDart>(
         'sd_dart_log_read',
         isLeaf: true,
@@ -155,16 +163,20 @@ final class Runtime {
   }
 
   Pointer<Void> loadContext() {
-    final context = load(contextParams);
-    if (context == nullptr) {
+    final status = load(contextParams, output);
+    freeOptions(contextParams);
+    final context = output.value;
+    if (status != 0 || context == nullptr) {
       stderr.writeln('exit teardown: the model did not load');
       exit(3);
     }
     return context;
   }
 
-  void generateOn(Pointer<Void> context) =>
-      generate(context, generationParams, imagesOut, countOut);
+  void generateOn(Pointer<Void> context) {
+    generate(context, generationParams, output);
+    freeResult(output.value);
+  }
 }
 
 void worker((SendPort, List<String>) arguments) {
@@ -252,7 +264,7 @@ Future<void> main(List<String> arguments) async {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     cExit(0);
   }
-  if (scenario == 'killed-in-load') {
+  if (scenario == 'killed-in-load' && arguments[4] == 'tracked') {
     // The worker sends 'loading' before it enters native code.
     runtime.drainLog();
     while (runtime.logSequence == 0 && !workerExited.isCompleted) {
@@ -264,15 +276,15 @@ Future<void> main(List<String> arguments) async {
     isolate.kill(priority: Isolate.immediate);
   }
   await workerExited.future;
+  events.close();
   exited.close();
   logPoll.cancel();
   runtime.drainLog();
-  if (runtime.logSequence == 0) {
+  if (runtime.logSequence == 0 && arguments[4] == 'tracked') {
     stderr.writeln('exit teardown: the worker logged nothing');
     exit(4);
   }
   if (scenario.startsWith('host-shutdown')) {
-    events.close();
     final count = DynamicLibrary.open(arguments[0])
         .lookupFunction<Int32 Function(), int Function()>(
           'sd_dart_exit_tracked_count',

@@ -25,7 +25,7 @@
 // makes the scenarios that can do without a generation on that backend skip
 // it: a loaded context already holds the backend's buffers.
 
-#include "sd_dart_wrapper.h"
+#include "image_runtime_options.h"
 
 #include <algorithm>
 #include <atomic>
@@ -114,7 +114,7 @@ std::atomic<void (*)()> on_log{nullptr};
 
 void collect_log(enum sd_log_level_t level, const char* text, void*) {
     if (void (*hook)() = on_log.load()) {
-        hook();
+        if (std::strstr(text, "weights:") != nullptr) hook();
     }
     std::lock_guard<std::mutex> lock(log_mutex);
     if (level >= SD_LOG_WARN) {
@@ -124,9 +124,11 @@ void collect_log(enum sd_log_level_t level, const char* text, void*) {
 
 std::atomic<void (*)(int)> on_progress{nullptr};
 
-void collect_progress(int step, int, float, void*) {
-    if (void (*hook)(int) = on_progress.load()) {
-        hook(step);
+void collect_progress(const sd_generation_progress_t* progress, void*) {
+    if (std::strcmp(progress->stage, "sampling") == 0) {
+        if (void (*hook)(int) = on_progress.load()) {
+            hook(static_cast<int>(progress->completed));
+        }
     }
 }
 
@@ -145,23 +147,20 @@ bool holds_taesd(const char* model) {
     return header.find("\"tae.decoder.") != std::string::npos;
 }
 
-sd_ctx_params_t context_params(const char* model, const char* backend, bool taesd) {
-    sd_ctx_params_t params;
-    sd_ctx_params_init(&params);
-    params.model_path = model;
-    params.taesd_path = taesd ? model : nullptr;
-    params.backend    = std::strcmp(backend, "default") == 0 ? nullptr : backend;
-    params.eager_load = true;
-    params.n_threads = 2;  // Bound fixture compute independently of host CPU count.
-    return params;
+image_test::Options context_options(const char* model, const char* backend, bool taesd) {
+    auto options = image_test::context_options(model, backend, taesd);
+    image_test::require(sd_opt_set_bool(options.get(), "eager_load", true));
+    return options;
 }
 
 sd_ctx_t* load(const char* model, const char* backend, bool tracked = true) {
-    const sd_ctx_params_t params = context_params(model, backend, holds_taesd(model));
-    sd_ctx_t* context            = tracked ? sd_dart_new_sd_ctx(&params) : new_sd_ctx(&params);
-    if (context == nullptr) {
-        std::lock_guard<std::mutex> lock(log_mutex);
-        std::fprintf(stderr, "%s", log_text.c_str());
+    auto options = context_options(model, backend, holds_taesd(model));
+    sd_ctx_t* context = nullptr;
+    const auto create = tracked ? sd_dart_ctx_create_v2 : sd_ctx_create;
+    if (create(options.get(), &context) != SD_STATUS_OK) {
+        char error[4096];
+        sd_dart_last_error(error, sizeof(error));
+        std::fprintf(stderr, "%s\n%s\n", error, sd_get_last_error());
     }
     CHECK(context != nullptr);
     return context;
@@ -169,29 +168,22 @@ sd_ctx_t* load(const char* model, const char* backend, bool tracked = true) {
 
 // Returns the number of images, or -1 when the generation failed.
 int generate(sd_ctx_t* context, int steps, bool guarded = true) {
-    sd_img_gen_params_t params;
-    sd_img_gen_params_init(&params);
-    params.prompt                         = "a lighthouse";
-    params.negative_prompt                = "";
-    params.width                          = image_size;
-    params.height                         = image_size;
-    params.seed                           = 7;
-    params.sample_params.sample_steps     = steps;
-    params.sample_params.guidance.txt_cfg = 1.0f;
-    if (!guarded) {
-        sd_image_generation_result_t* result = nullptr;
-        const bool ok                        = generate_image(context, &params, &result);
-        const int count                      = ok ? result->count : -1;
-        free_sd_image_generation_result(result);
-        return count;
+    auto options = image_test::image_options(image_size, steps);
+    if (on_progress.load()) {
+        const sd_progress_options_t progress{};
+        image_test::require(sd_ctx_set_progress_callback(context, collect_progress, nullptr, &progress));
     }
-    sd_image_t* images = nullptr;
-    int count          = 0;
-    const bool ok      = sd_dart_generate_image(context, &params, &images, &count);
-    if (images != nullptr) {
-        free_sd_images(images, count);
+    const auto generate_image = guarded ? sd_dart_generate_image_v2 : sd_generate_image;
+    sd_result_t* result = nullptr;
+    const auto status = generate_image(context, options.get(), &result);
+    if (status != SD_STATUS_OK) {
+        char error[4096];
+        sd_dart_last_error(error, sizeof(error));
+        std::fprintf(stderr, "generation failed %d: %s\n%s\n", status, error, sd_get_last_error());
     }
-    return ok ? count : -1;
+    const int count = status == SD_STATUS_OK ? static_cast<int>(sd_result_get_image_count(result)) : -1;
+    sd_result_free(result);
+    return count;
 }
 
 using Tensors = std::map<std::string, std::vector<int64_t>>;
@@ -256,9 +248,10 @@ int make_model(const char* path, int64_t hidden, int64_t caption) {
             log_text.clear();
         }
         // With a TAESD decoder the model needs no VAE, which would be 320 MB.
-        const sd_ctx_params_t params = context_params(path, "cpu", true);
-        if (sd_ctx_t* context = new_sd_ctx(&params)) {
-            free_sd_ctx(context);
+        auto options = context_options(path, "cpu", true);
+        sd_ctx_t* context = nullptr;
+        if (sd_dart_ctx_create_v2(options.get(), &context) == SD_STATUS_OK) {
+            sd_dart_exit_free(context);
             CHECK(holds_taesd(path));
             return 0;
         }
@@ -437,7 +430,7 @@ int test_generate(const char* model, const char* backend, bool guarded = false) 
     sd_ctx_t* context = load(model, backend, guarded);
     CHECK(generate(context, 1, guarded) == 1);
     if (guarded) sd_dart_exit_free(context);
-    else free_sd_ctx(context);
+    else sd_ctx_free(context);
     return 0;
 }
 
@@ -535,6 +528,7 @@ int test_load_wait(const char* model, const char* backend) {
     start_heartbeat();
     static const char* load_model   = model;
     static const char* load_backend = backend;
+    sd_set_log_callback(collect_log, nullptr, false);
     on_log.store([] {
         if (held.exchange(true)) {
             return;
@@ -647,7 +641,9 @@ int test_exit_in_load(const char* model, const char* backend) {
     static const char* load_model   = model;
     static const char* load_backend = backend;
     call_began.store(false);
-    sd_set_log_callback([](enum sd_log_level_t, const char*, void*) { stay_in_call(); }, nullptr);
+    sd_set_log_callback([](enum sd_log_level_t, const char* text, void*) {
+        if (std::strstr(text, "weights:")) stay_in_call();
+    }, nullptr, false);
     std::thread([] { load(load_model, load_backend); }).detach();
     while (!call_began.load()) {
         sleep_ms(1);
@@ -666,7 +662,7 @@ int test_generate_through_exit(const char* model, const char* backend) {
         end_checked_exit();
     }) == 0);
     static sd_ctx_t* context = load(model, backend, false);
-    sd_set_log_callback(note_log, nullptr);
+    sd_set_log_callback(note_log, nullptr, false);
     call_began.store(false);
     on_progress.store([](int) { call_began.store(true); });
     std::thread([] {
@@ -786,8 +782,9 @@ int test_log(const char* model, const char* backend) {
     const bool taesd = holds_taesd(model);
 
     const std::string missing    = std::string(model) + ".missing";
-    const sd_ctx_params_t absent = context_params(missing.c_str(), backend, false);
-    CHECK(sd_dart_new_sd_ctx(&absent) == nullptr);
+    sd_ctx_t* failed = nullptr;
+    auto absent = context_options(missing.c_str(), backend, false);
+    CHECK(sd_dart_ctx_create_v2(absent.get(), &failed) != SD_STATUS_OK && failed == nullptr);
     const std::string no_file = last_error();
     CHECK(no_file.find(missing) != std::string::npos);
 
@@ -804,17 +801,17 @@ int test_log(const char* model, const char* backend) {
         CHECK(copy != nullptr && std::fwrite(start.data(), 1, start.size(), copy) == start.size());
         CHECK(std::fclose(copy) == 0);
     }
-    const sd_ctx_params_t cut = context_params(truncated.c_str(), backend, taesd);
-    CHECK(sd_dart_new_sd_ctx(&cut) == nullptr);
+    auto cut = context_options(truncated.c_str(), backend, taesd);
+    CHECK(sd_dart_ctx_create_v2(cut.get(), &failed) != SD_STATUS_OK && failed == nullptr);
     const std::string cut_file = last_error();
     std::remove(truncated.c_str());
     CHECK(!cut_file.empty() && cut_file != no_file && cut_file.find(missing) == std::string::npos);
 
     // The model in the place of a VAE, with nothing to denoise.
-    sd_ctx_params_t wrong_role = context_params(model, backend, false);
-    wrong_role.model_path      = nullptr;
-    wrong_role.vae_path        = model;
-    CHECK(sd_dart_new_sd_ctx(&wrong_role) == nullptr);
+    auto wrong_role = context_options(model, backend, false);
+    image_test::require(sd_opt_unset(wrong_role.get(), "model_path"));
+    image_test::require(sd_opt_set_string(wrong_role.get(), "vae_path", model));
+    CHECK(sd_dart_ctx_create_v2(wrong_role.get(), &failed) != SD_STATUS_OK && failed == nullptr);
     const std::string wrong_file = last_error();
     CHECK(!wrong_file.empty() && wrong_file != cut_file);
     CHECK(sd_dart_exit_tracked_count() == 0);
@@ -849,12 +846,12 @@ int test_log(const char* model, const char* backend) {
 
 int main(int argc, char** argv) {
     const std::string scenario = argc > 1 ? argv[1] : "";
-    sd_set_log_callback(collect_log, nullptr);
-    sd_set_progress_callback(collect_progress, nullptr);
+    sd_dart_log_enable();
     // The scenarios are about what teardown does once the calls in flight
     // have ended. A busy machine must not turn that into the timeout.
     sd_dart_exit_set_wait_ms(120000, 120000);
     if (argc >= 3 && argc <= 5 && scenario == "make-model") {
+        sd_set_log_callback(collect_log, nullptr, false);
         return make_model(argv[2], argc >= 4 ? std::atoll(argv[3]) : 32,
                           argc == 5 ? std::atoll(argv[4]) : 16);
     }

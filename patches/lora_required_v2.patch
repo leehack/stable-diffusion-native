@@ -1,0 +1,298 @@
+diff --git a/src/api/generation.cpp b/src/api/generation.cpp
+--- a/src/api/generation.cpp
++++ b/src/api/generation.cpp
+@@ -13,11 +13,40 @@
+ #include "core/util.h"
+ #include "dgl/diagnostic.h"
+ #include "dgl/executor.h"
++#include "dgl/model_value.h"
+ #include "dgl/models/component_sources.h"
+ #include "model/vae/geometry.hpp"
+ #include "name_conversion.h"
+
+ bool sd_dart_intrinsic_tiny_required(const void* engine);
++
++bool sd_dart_required_loras_active();
++
++namespace {
++    struct LoraRefusal {
++        std::string path;
++        const char* reason = nullptr;
++    };
++
++    thread_local LoraRefusal* lora_refusal = nullptr;
++
++    struct LoraRefusalScope {
++        LoraRefusal refusal;
++        LoraRefusal* previous = lora_refusal;
++
++        explicit LoraRefusalScope(bool required) {
++            lora_refusal = required ? &refusal : nullptr;
++        }
++        ~LoraRefusalScope() { lora_refusal = previous; }
++    };
++}
++
++void sd_dart_note_lora_refusal(const std::string& path, const char* reason) {
++    if (lora_refusal) {
++        lora_refusal->path = path;
++        lora_refusal->reason = reason;
++    }
++}
+
+ namespace sd::api {
+     GenerationModel::GenerationModel(std::shared_ptr<sd_opt_t> source, Operation purpose)
+@@ -240,6 +269,55 @@
+         return int64_t((uint64_t(entropy()) << 32 | entropy()) & INT64_MAX);
+     }
+
++    static std::string caller_lora_path(const char* path) {
++        nlohmann::json files = nlohmann::json::object();
++        return dgl::file_key(path, files);
++    }
++
++    static void log_lora_refusal(const ImageConfig& image, const LoraRefusal& refusal) {
++        if (!refusal.reason)
++            return;
++        for (uint32_t i = 0; i < image.lora_count; ++i) {
++            const auto& lora = image.loras[i];
++            if (!lora.is_high_noise && caller_lora_path(lora.path) == refusal.path) {
++                LOG_ERROR("required LoRA '%s' %s", lora.path, refusal.reason);
++                return;
++            }
++        }
++    }
++
++    static void check_required_loras(const dgl::Context& execution, uint64_t epoch, const ImageConfig& image) {
++        for (uint32_t i = 0; i < image.lora_count; ++i) {
++            const auto& lora = image.loras[i];
++            if (lora.is_high_noise)
++                continue;
++            const auto path = caller_lora_path(lora.path);
++            bool applied = false;
++            for (const auto& [key, resource] : execution.resources) {
++                if (resource.last_use <= epoch)
++                    continue;
++                const auto value = resource.value.lock();
++                if (!value || !value->loras)
++                    continue;
++                const auto& bindings = value->loras->bindings;
++                const auto& model = dgl::model_from_value(*value);
++                for (size_t k = 0; k < bindings.size(); ++k) {
++                    if (bindings[k].file->path == path && model.lora_changed(k) != 0) {
++                        applied = true;
++                        break;
++                    }
++                }
++                if (applied)
++                    break;
++            }
++            if (!applied) {
++                const auto message = std::string("required LoRA '") + lora.path + "' applied no tensor to the model";
++                LOG_ERROR("%s", message.c_str());
++                throw dgl::Error(SD_STATUS_GENERATION_FAILED, message);
++            }
++        }
++    }
++
+     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+         GenerationRun request(context);
+         FileAccessScope access(context.execution.file_access);
+@@ -256,16 +334,29 @@
+             config.image.sample_params.guidance.txt_cfg = *sampling.default_txt_cfg;
+         const auto seed = resolved_seed(config.image.seed);
+         auto result     = std::make_unique<sd_result_t>();
+-        for (int i = 0; i < config.image.batch_count; ++i) {
+-            if (context.cancellation.load() == SD_CANCEL_NEW_LATENTS)
+-                break;
+-            auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
+-            auto value   = request.execute_program(program);
+-            append_program_image(*result, value, program.source);
++        const bool required = sd_dart_required_loras_active();
++        if (required && !context.execution.keep_resources)
++            throw dgl::Error(SD_STATUS_UNSUPPORTED, "required LoRA validation needs a reusable context");
++
++        const auto epoch = context.execution.resource_epoch;
++        LoraRefusalScope refusal(required);
++        try {
++            for (int i = 0; i < config.image.batch_count; ++i) {
++                if (context.cancellation.load() == SD_CANCEL_NEW_LATENTS)
++                    break;
++                auto program = image_program(context, config.image, snapshot.get(), int64_t((uint64_t(seed) + uint64_t(i)) & INT64_MAX));
++                auto value   = request.execute_program(program);
++                append_program_image(*result, value, program.source);
++            }
++        } catch (...) {
++            log_lora_refusal(config.image, refusal.refusal);
++            throw;
+         }
+         if (result->images.empty())
+             throw dgl::Error(SD_STATUS_CANCELLED, "generation cancelled before the next image");
+         context.check_cancelled();
++        if (required)
++            check_required_loras(context.execution, epoch, config.image);
+         *out = result.release();
+         return SD_STATUS_OK;
+     }
+diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
+--- a/src/api/generation_program.cpp
++++ b/src/api/generation_program.cpp
+@@ -10,6 +10,8 @@
+ #include "model/vae/geometry.hpp"
+ #include "name_conversion.h"
+ #include "runtime/guidance.h"
++
++bool sd_dart_required_loras_active();
+
+ namespace sd::api {
+     std::string GenerationTemplate::render(const std::string& name, const nlohmann::json& overrides) const {
+@@ -143,18 +145,31 @@
+     static LoraBindings lora_bindings(const ContextConfig& settings, SDVersion family, const sd_lora_t* loras, uint32_t count) {
+         LoraBindings result;
+         for (uint32_t i = 0; i < count; ++i) {
+-            if (loras[i].is_high_noise)
++            const bool required = sd_dart_required_loras_active();
++            if (loras[i].is_high_noise) {
++                if (required) {
++                    const auto message = "required LoRA '" + text(loras[i].path) + "' is a high-noise LoRA, which image generation does not apply";
++                    LOG_ERROR("%s", message.c_str());
++                    throw dgl::Error(SD_STATUS_UNSUPPORTED, message);
++                }
+                 continue;
++            }
+             ModelLoader metadata;
+-            if (!metadata.init_from_file_and_convert_name(text(loras[i].path), "lora.", family))
++            if (!metadata.init_from_file_and_convert_name(text(loras[i].path), "lora.", family)) {
++                if (required)
++                    LOG_ERROR("required LoRA '%s' cannot be inspected", loras[i].path);
+                 throw dgl::Error(SD_STATUS_LOAD_FAILED, "cannot inspect LoRA '" + text(loras[i].path) + "'");
++            }
+             bool diffusion = false, conditioning = false;
+             for (const auto& name : metadata.get_tensor_names()) {
+                 diffusion |= is_diffusion_model_name(name);
+                 conditioning |= is_cond_stage_model_name(name);
+             }
+-            if (!diffusion && !conditioning)
++            if (!diffusion && !conditioning) {
++                if (required)
++                    LOG_ERROR("required LoRA '%s' has no diffusion or text-encoder tensors", loras[i].path);
+                 throw dgl::Error(SD_STATUS_UNSUPPORTED, "LoRA has no diffusion or text-encoder targets");
++            }
+             const auto number = std::to_string(i);
+             const auto model = "model_" + number, encoder = "text_" + number;
+             result.source += render_template("lora", {{"name", "lora_" + number}, {"path", text(loras[i].path)}, {"diffusion", diffusion}, {"conditioning", conditioning}, {"model_result", model}, {"text_result", encoder}, {"model_source", result.model}, {"text_source", result.text}, {"weight", loras[i].multiplier}, {"mode", sd_lora_apply_mode_name(settings.lora_apply_mode)}});
+diff --git a/src/dgl/models/lora.h b/src/dgl/models/lora.h
+--- a/src/dgl/models/lora.h
++++ b/src/dgl/models/lora.h
+@@ -44,6 +44,7 @@
+     public:
+         void end();
+         void reset();
++        size_t changed(size_t index) const;
+         bool prepare(const LoraConfig& config, const std::shared_ptr<ModelManager::ResourceHandle>& weights, SDVersion version, SDBackendManager& backends, SDBackendModule module, int n_threads, bool merge_weights);
+         const std::shared_ptr<WeightAdapter>& adapter() const { return adapter_; }
+     };
+diff --git a/src/dgl/models/lora.cpp b/src/dgl/models/lora.cpp
+--- a/src/dgl/models/lora.cpp
++++ b/src/dgl/models/lora.cpp
+@@ -5,6 +5,8 @@
+
+ #include "core/ggml_extend_backend.h"
+ #include "model/adapter/lora.hpp"
++
++void sd_dart_note_lora_refusal(const std::string& path, const char* reason);
+
+ namespace sd::dgl::models {
+
+@@ -79,11 +81,16 @@
+         for (const auto& model : models_) {
+             if (!model->applied_lora_tensors.empty() || !model->skipped_incompatible_lora_tensors.empty()) {
+                 model->stat(true, sd_backend_module_name(module_));
++                model->sd_dart_changed += model->sd_dart_applied_count();
+                 model->applied_lora_tensors.clear();
+                 model->skipped_incompatible_lora_tensors.clear();
+             }
+             model->runner_end();
+         }
++    }
++
++    size_t LoraExecution::changed(size_t index) const {
++        return index < models_.size() ? models_[index]->sd_dart_changed : 0;
+     }
+
+     void LoraExecution::reset() {
+@@ -119,8 +126,10 @@
+         for (auto& spec : specs) {
+             auto model = std::make_shared<LoraModel>(spec.path, backend, params_backend, weights, spec.file_id,
+                                                      version, residency, backends.params_backend_follows_runtime(module));
+-            if (!model->init_params(n_threads))
++            if (!model->init_params(n_threads)) {
++                sd_dart_note_lora_refusal(spec.path, "cannot be loaded");
+                 return false;
++            }
+             model->preprocess_lora_tensors(names);
+             std::set<std::string_view> keys;
+             for (const auto& [name, _] : model->lora_tensors)
+@@ -137,8 +146,10 @@
+                     }
+                 }
+             }
+-            if (!matches)
++            if (!matches) {
++                sd_dart_note_lora_refusal(spec.path, "matches no model weight");
+                 throw std::runtime_error("LoRA '" + spec.path + "' has no matching model weights");
++            }
+             model->multiplier = spec.multiplier;
+             spec.prepared     = model;
+             models.push_back(std::move(model));
+diff --git a/src/dgl/models/model_base.h b/src/dgl/models/model_base.h
+--- a/src/dgl/models/model_base.h
++++ b/src/dgl/models/model_base.h
+@@ -100,6 +100,7 @@
+         void set_shared_weights(std::string key) { model_weights->set_shared_weights(std::move(key)); }
+         bool init_variant(const Model& base, std::shared_ptr<const LoraConfig> loras);
+         ModelLoader::Dependencies dependencies() const;
++        size_t lora_changed(size_t index) const { return lora_execution_.changed(index); }
+     };
+
+ }  // namespace sd::dgl::models
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -26,6 +26,14 @@
+     std::map<ggml_tensor*, ggml_tensor*> int8_merged_weights;
+     std::map<ggml_tensor*, ggml_tensor*> int8_merge_status;
+     std::set<std::string> applied_lora_tensors;
++    size_t sd_dart_changed = 0;
++
++    size_t sd_dart_applied_count() const {
++        size_t count = 0;
++        for (const auto& name : applied_lora_tensors)
++            count += skipped_incompatible_lora_tensors.count(name) == 0;
++        return count;
++    }
+     std::set<std::string> swapped_lora_up_tensors;
+     std::set<std::string> skipped_incompatible_lora_tensors;
+     std::set<std::string> warned_incompatible_model_tensors;
+diff --git a/src/model/adapter/lora_merge.cpp b/src/model/adapter/lora_merge.cpp
+--- a/src/model/adapter/lora_merge.cpp
++++ b/src/model/adapter/lora_merge.cpp
+@@ -51,7 +51,8 @@
+         // Adapters apply in order to the same targets.
+         for (; progress.completed < loras.size(); ++progress.completed, progress.written.clear()) {
+             const auto& spec = loras[progress.completed];
+-            auto lora        = spec.prepared.lock();
++            const auto prepared = spec.prepared.lock();
++            auto lora           = prepared;
+             if (lora && (lora->backend() != target.compute_backend || lora->params_backend != target.params_backend))
+                 lora.reset();
+             const bool temporary = !lora;
+@@ -132,6 +133,8 @@
+                          progress.batch_bytes / (1024.0 * 1024.0));
+             }
+             if (temporary) {
++                if (prepared)
++                    prepared->sd_dart_changed += lora->sd_dart_applied_count();
+                 lora->stat(true);
+                 lora->release_loaded_tensors();
+             } else {

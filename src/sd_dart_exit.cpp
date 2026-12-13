@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -31,6 +32,7 @@ struct Entry {
     int32_t stage            = 0;
     uint64_t order           = 0;
     bool backend_failed      = false;
+    bool control_net         = false;
 };
 
 // A thread that just left a call in flight usually still makes short calls on
@@ -138,7 +140,7 @@ void arm() {
 #endif
 }
 
-bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage) {
+bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage, bool control_net = false) {
     if (object == nullptr || free_fn == nullptr ||
         stage < SD_DART_EXIT_STAGE_CONTEXT_USER || stage > SD_DART_EXIT_STAGE_RESOURCE) {
         return false;
@@ -149,7 +151,7 @@ bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int3
         if (!admit(registry, lock)) {
             return false;
         }
-        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++};
+        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++, false, control_net};
     }
     arm();
     return true;
@@ -228,7 +230,7 @@ struct ErrorWindow {
 };
 
 void free_context(void* object) {
-    free_sd_ctx(static_cast<sd_ctx_t*>(object));
+    sd_ctx_free(static_cast<sd_ctx_t*>(object));
 }
 
 void cancel_context(void* object) {
@@ -414,104 +416,149 @@ SdDartStaticsCall::~SdDartStaticsCall() {
     }
 }
 
-static sd_ctx_t* new_context(const sd_ctx_params_t* sd_ctx_params, bool intrinsic_tiny) {
+static sd_status_t record_upstream_failure(sd_status_t status) {
+    const char* message = sd_get_last_error();
+    if (message && *message) {
+        sd_dart_log_load_rejected(message);
+    }
+    return status;
+}
+
+static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, bool intrinsic_tiny) {
     Call call(kObjectCall | kWorkCall);
+    if (out) *out = nullptr;
+    if (!call.counted) return SD_STATUS_BUSY;
+    sd_dart_log_enable();
     ErrorWindow errors;
-    // The pinned upstream asserts when a VRAM budget prevents its load-time
-    // prediction probe. Auto-fit skips planning on an integrated-only default
-    // GPU, so that route needs an explicit backend before it is safe too.
-    if (sd_ctx_params != nullptr && sd_ctx_params->max_vram != nullptr &&
-        sd_ctx_params->max_vram[0] != '\0') {
-        const bool explicit_params_backend = sd_ctx_params->params_backend != nullptr &&
-                                             sd_ctx_params->params_backend[0] != '\0';
-        if (!sd_ctx_params->auto_fit || explicit_params_backend) {
+    if (!out) {
+        sd_dart_log_load_rejected("ctx_out is required");
+        return SD_STATUS_INVALID_ARGUMENT;
+    }
+    sd_ctx_t* context = nullptr;
+    const auto created = sd_ctx_create(options, &context);
+    if (created != SD_STATUS_OK) {
+        return record_upstream_failure(created);
+    }
+    std::unique_ptr<sd_ctx_t, decltype(&sd_ctx_free)> owned(context, sd_ctx_free);
+    bool max_vram, auto_fit, params_backend, backend;
+    sd_dart_ctx_settings_impl(context, &max_vram, &auto_fit, &params_backend, &backend);
+    if (max_vram) {
+        if (!auto_fit || params_backend) {
             sd_dart_log_load_rejected("max_vram requires auto_fit=true and an empty params_backend; the pinned runtime disables auto-fit with an explicit params_backend and may abort without planning.");
-            return nullptr;
+            return SD_STATUS_UNSUPPORTED;
         }
-        if (sd_ctx_params->backend == nullptr || sd_ctx_params->backend[0] == '\0') {
+        if (!backend) {
             try {
                 if (sd_dart_default_gpu_is_integrated()) {
                     sd_dart_log_load_rejected("max_vram on an integrated-only GPU requires an explicit backend so auto-fit can plan it.");
-                    return nullptr;
+                    return SD_STATUS_UNSUPPORTED;
                 }
             } catch (...) {
                 sd_dart_log_load_rejected("Cannot inspect the default GPU safely for max_vram; select an explicit backend.");
-                return nullptr;
+                return SD_STATUS_UNSUPPORTED;
             }
         }
     }
 #if SD_DART_METAL
-    // ggml-metal's GROUP_NORM writes only the first batch item
-    // (leejet/stable-diffusion.cpp#2149), so batched CFG returns a wrong
-    // image as a success that no backend failure reveals.
-    sd_ctx_params_t unbatched;
-    if (sd_ctx_params != nullptr && sd_ctx_params->batched_cfg) {
-        unbatched             = *sd_ctx_params;
-        unbatched.batched_cfg = false;
-        sd_ctx_params         = &unbatched;
+    // Keep unbatched CFG pending physical Metal qualification of #2149.
+    if (!sd_dgl_ctx_set(sd_ctx_get_dgl_ctx(context), "batched_cfg", "false")) {
+        return record_upstream_failure(SD_STATUS_LOAD_FAILED);
     }
 #endif
+    if (intrinsic_tiny) {
+        sd_dart_ctx_require_intrinsic_tiny_impl(context);
+    }
     sd_dart_graph_split_install();
-    sd_ctx_t* context = intrinsic_tiny ? sd_dart_new_sd_ctx_intrinsic_tiny_impl(sd_ctx_params)
-                                       : new_sd_ctx(sd_ctx_params);
-    insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT);
-    return context;
+    const auto progress = sd_dart_progress_attach(context);
+    if (progress != SD_STATUS_OK) {
+        return record_upstream_failure(progress);
+    }
+    bool control_net = false;
+    const auto prepared = sd_dart_ctx_prepare_components_impl(context, &control_net);
+    if (prepared != SD_STATUS_OK) {
+        return record_upstream_failure(prepared);
+    }
+    if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net)) {
+        return SD_STATUS_BUSY;
+    }
+    *out = owned.release();
+    return SD_STATUS_OK;
 }
 
-sd_ctx_t* sd_dart_new_sd_ctx(const sd_ctx_params_t* params) {
-    return new_context(params, false);
+sd_status_t sd_dart_ctx_create_v2(const sd_ctx_opt_t* options, sd_ctx_t** out) {
+    return create_context(options, out, false);
 }
 
-sd_ctx_t* sd_dart_new_sd_ctx_intrinsic_tiny_v1(const sd_ctx_params_t* params) {
-    return new_context(params, true);
+sd_status_t sd_dart_ctx_create_intrinsic_tiny_v2(const sd_ctx_opt_t* options, sd_ctx_t** out) {
+    return create_context(options, out, true);
+}
+
+bool sd_dart_ctx_has_control_net_v2(const sd_ctx_t* context) {
+    Registry& registry = state();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.objects.find(const_cast<sd_ctx_t*>(context));
+    return found != registry.objects.end() && found->second.control_net;
 }
 
 namespace {
 
-// Moves the images out of upstream's result into an array that
-// free_sd_images() frees, as generate_image() returned before upstream
-// switched to owned results, and frees the rest of the result with its
-// generation_info. Both are allocated by this library's C runtime.
-sd_image_t* take_images(sd_image_generation_result_t* result, int* count) {
-    *count = 0;
-    if (result == nullptr || result->count <= 0) {
-        free_sd_image_generation_result(result);
-        return nullptr;
-    }
-    auto* images = static_cast<sd_image_t*>(calloc(static_cast<size_t>(result->count), sizeof(sd_image_t)));
-    if (images == nullptr) {
-        free_sd_image_generation_result(result);
-        return nullptr;
-    }
-    for (int i = 0; i < result->count; ++i) {
-        images[i]                   = result->items[i].image;
-        result->items[i].image.data = nullptr;
-    }
-    *count = result->count;
-    free_sd_image_generation_result(result);
-    return images;
-}
-
-}  // namespace
-
-namespace {
-
-// Set for the duration of one sd_dart_generate_image_required_loras_v1() call
-// on its thread; upstream reads it through sd_dart_required_loras_active().
+// Upstream's required-LoRA carry observes this only during the calling
+// thread's generation.
 thread_local bool required_loras = false;
 
 struct RequiredLorasScope {
+    const bool previous = required_loras;
     explicit RequiredLorasScope(bool required) { required_loras = required; }
-    ~RequiredLorasScope() { required_loras = false; }
-    RequiredLorasScope(const RequiredLorasScope&)            = delete;
+    ~RequiredLorasScope() { required_loras = previous; }
+    RequiredLorasScope(const RequiredLorasScope&) = delete;
     RequiredLorasScope& operator=(const RequiredLorasScope&) = delete;
 };
 
-bool guarded_generate(sd_ctx_t* sd_ctx,
-                      const sd_img_gen_params_t* sd_img_gen_params,
-                      sd_image_t** images_out,
-                      int* num_images_out,
-                      bool loras_required);
+sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
+                             sd_result_t** out, bool loras_required) {
+    Call call(kWorkCall);
+    if (out) *out = nullptr;
+    if (!call.counted) return SD_STATUS_BUSY;
+    sd_dart_log_enable();
+    sd_dart_graph_split_install();
+    ErrorWindow errors;
+    if (!out) {
+        sd_dart_log_load_rejected("result_out is required");
+        return SD_STATUS_INVALID_ARGUMENT;
+    }
+    Registry& registry = state();
+    bool context_failed = false;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.objects.find(context);
+        context_failed = found != registry.objects.end() && found->second.backend_failed;
+    }
+    if (context_failed) {
+        sd_dart_log_generation_failed();
+        return SD_STATUS_GENERATION_FAILED;
+    }
+
+    const uint64_t before = sd_dart_log_backend_failures();
+    RequiredLorasScope scope(loras_required);
+    sd_result_t* result = nullptr;
+    const auto status = sd_generate_image(context, options, &result);
+    if (sd_dart_log_backend_failures() != before) {
+        {
+            std::lock_guard<std::mutex> lock(registry.mutex);
+            const auto found = registry.objects.find(context);
+            if (found != registry.objects.end()) found->second.backend_failed = true;
+        }
+        sd_dart_log_generation_failed();
+        sd_result_free(result);
+        return SD_STATUS_GENERATION_FAILED;
+    }
+    if (status != SD_STATUS_OK) {
+        sd_result_free(result);
+        return record_upstream_failure(status);
+    }
+    *out = result;
+    return SD_STATUS_OK;
+}
 
 }  // namespace
 
@@ -519,73 +566,13 @@ bool sd_dart_required_loras_active() {
     return required_loras;
 }
 
-bool sd_dart_generate_image(sd_ctx_t* sd_ctx,
-                            const sd_img_gen_params_t* sd_img_gen_params,
-                            sd_image_t** images_out,
-                            int* num_images_out) {
-    return guarded_generate(sd_ctx, sd_img_gen_params, images_out, num_images_out, false);
+sd_status_t sd_dart_generate_image_v2(sd_ctx_t* context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+    return guarded_generate(context, options, out, false);
 }
 
-bool sd_dart_generate_image_required_loras_v1(sd_ctx_t* sd_ctx,
-                                              const sd_img_gen_params_t* sd_img_gen_params,
-                                              sd_image_t** images_out,
-                                              int* num_images_out) {
-    return guarded_generate(sd_ctx, sd_img_gen_params, images_out, num_images_out, true);
+sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+    return guarded_generate(context, options, out, true);
 }
-
-namespace {
-
-bool guarded_generate(sd_ctx_t* sd_ctx,
-                      const sd_img_gen_params_t* sd_img_gen_params,
-                      sd_image_t** images_out,
-                      int* num_images_out,
-                      bool loras_required) {
-    Call call(kWorkCall);
-    sd_dart_log_enable();
-    sd_dart_graph_split_install();
-    ErrorWindow errors;
-    if (images_out != nullptr) *images_out = nullptr;
-    if (num_images_out != nullptr) *num_images_out = 0;
-    Registry& registry = state();
-    bool context_failed = false;
-    {
-        std::lock_guard<std::mutex> lock(registry.mutex);
-        const auto found = registry.objects.find(sd_ctx);
-        context_failed = found != registry.objects.end() && found->second.backend_failed;
-    }
-    if (context_failed) {
-        // The recorder can wait on its own flags. Keep cancellation and
-        // disposal independent of that wait, as on the failure path below.
-        sd_dart_log_generation_failed();
-        return false;
-    }
-    const uint64_t before = sd_dart_log_backend_failures();
-    sd_image_generation_result_t* result = nullptr;
-    bool ok = false;
-    {
-        RequiredLorasScope scope(loras_required);
-        ok = generate_image(sd_ctx, sd_img_gen_params, &result);
-    }
-    const bool backend_failed = sd_dart_log_backend_failures() != before;
-    if (backend_failed) {
-        {
-            std::lock_guard<std::mutex> lock(registry.mutex);
-            const auto found = registry.objects.find(sd_ctx);
-            if (found != registry.objects.end()) found->second.backend_failed = true;
-        }
-        sd_dart_log_generation_failed();
-    }
-    if (!ok || backend_failed || images_out == nullptr) {
-        free_sd_image_generation_result(result);
-        return ok && !backend_failed;
-    }
-    int count   = 0;
-    *images_out = take_images(result, &count);
-    if (num_images_out != nullptr) *num_images_out = count;
-    return *images_out != nullptr;
-}
-
-}  // namespace
 
 void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     Registry& registry = state();

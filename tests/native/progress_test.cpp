@@ -1,10 +1,11 @@
 // Exercises src/sd_dart_wrapper.cpp against a stand-in for upstream's
-// sd_set_progress_callback(), so it needs no model and runs under sanitizers.
+// sd_ctx_set_progress_callback(), so it needs no model and runs under sanitizers.
 //
 // With the argument `exit` it only checks that reporting and reading stay
 // safe while exit() runs.
 
 #include "sd_dart_wrapper.h"
+#include "sd_dart_internal.h"
 
 #include <atomic>
 #include <chrono>
@@ -27,12 +28,15 @@ namespace {
 // The number of recent reports the header promises to keep.
 const uint64_t kKept = 4095;
 
-std::atomic<sd_progress_cb_t> upstream_callback{nullptr};
+std::atomic<sd_generation_progress_cb_t> upstream_callback{nullptr};
 std::atomic<int> upstream_registrations{0};
 
 // What upstream does for each progress step.
 void report(int step, int steps, float time) {
-    upstream_callback.load()(step, steps, time, nullptr);
+    sd_sampling_progress_t sampling{};
+    sampling.step_seconds = time;
+    const sd_generation_progress_t progress{"sampling", nullptr, nullptr, step, steps, &sampling};
+    upstream_callback.load()(&progress, nullptr);
 }
 
 // A report whose three arguments all follow from `n`, so a reader can tell a
@@ -100,20 +104,17 @@ void test_reads_nothing_before_it_is_enabled() {
     CHECK(upstream_registrations == 0);
 }
 
-void test_enable_returns_registered_and_registers_once() {
-    std::vector<std::thread> threads;
-    for (int i = 0; i < 8; i++) {
-        threads.emplace_back([] {
-            sd_dart_progress_enable();
-            // Upstream prints progress bars only while its callback is null.
-            CHECK(upstream_callback.load() != nullptr);
-        });
-    }
-    for (std::thread& thread : threads) {
-        thread.join();
-    }
+void test_registers_per_context_after_enable() {
+    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
+    CHECK(upstream_registrations == 0);
     sd_dart_progress_enable();
+    sd_dart_progress_enable();
+    CHECK(upstream_registrations == 0);
+    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
     CHECK(upstream_registrations == 1);
+    CHECK(upstream_callback.load() != nullptr);
+    const sd_generation_progress_t loading{"loading", nullptr, nullptr, 1, 2, nullptr};
+    upstream_callback.load()(&loading, nullptr);
     CHECK(latest_sequence() == 0);
 }
 
@@ -265,6 +266,7 @@ void test_concurrent_reporters_lose_no_report() {
 
 int report_until_exit() {
     sd_dart_progress_enable();
+    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
     for (int i = 0; i < 4; i++) {
         std::thread([] {
             for (uint64_t n = 0;; n++) {
@@ -289,12 +291,12 @@ int report_until_exit() {
 
 }  // namespace
 
-extern "C" void sd_set_progress_callback(sd_progress_cb_t cb, void*) {
+sd_status_t sd_ctx_set_progress_callback(sd_ctx_t*, sd_generation_progress_cb_t callback, void*,
+                                         const sd_progress_options_t* options) {
+    CHECK(options && !options->console_progress && !options->preview.mode);
     upstream_registrations++;
-    // Long enough for a second caller of sd_dart_progress_enable() to return
-    // early if it did not wait for this one.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    upstream_callback.store(cb);
+    upstream_callback.store(callback);
+    return SD_STATUS_OK;
 }
 
 int main(int argc, char** argv) {
@@ -302,7 +304,7 @@ int main(int argc, char** argv) {
         return report_until_exit();
     }
     test_reads_nothing_before_it_is_enabled();
-    test_enable_returns_registered_and_registers_once();
+    test_registers_per_context_after_enable();
     test_reads_reports_in_order();
     test_keeps_the_promised_number_of_reports();
     test_a_reader_that_keeps_up_gets_every_report();

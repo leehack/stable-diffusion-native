@@ -302,7 +302,7 @@ void sd_dart_log_enable(void) {
     int expected = kUnregistered;
     if (state.registration.compare_exchange_strong(expected, kRegistering)) {
         ggml_log_set(record_ggml, nullptr);
-        sd_set_log_callback(record_upstream, nullptr);
+        sd_set_log_callback(record_upstream, nullptr, false);
         state.registration.store(kRegistered);
         return;
     }

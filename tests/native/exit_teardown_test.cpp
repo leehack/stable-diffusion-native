@@ -59,11 +59,50 @@
 
 // The stand-in for upstream: a context is a heap block that knows whether it
 // is being generated on and whether a cancellation is pending.
+struct sd_opt {
+    const char* max_vram = nullptr;
+    const char* params_backend = nullptr;
+    const char* backend = nullptr;
+    int n_threads = 0;
+    bool auto_fit = false;
+    bool batched_cfg = false;
+};
+
+struct sd_dgl_ctx_t {
+    bool batched_cfg = false;
+};
+
+struct sd_result {
+    int count = 0;
+};
+
 struct sd_ctx_t {
+    sd_opt options;
+    sd_dgl_ctx_t execution;
+    bool prepared = false;
     std::atomic<int> cancel{SD_CANCEL_RESET};
     std::atomic<int> cancel_requests{0};
     std::atomic<bool> generating{false};
 };
+
+sd_ctx_t* create_raw(const sd_ctx_opt_t* options) {
+    sd_ctx_t* context = nullptr;
+    sd_ctx_create(options, &context);
+    return context;
+}
+
+sd_ctx_t* create_tracked(const sd_ctx_opt_t* options) {
+    sd_ctx_t* context = nullptr;
+    sd_dart_ctx_create_v2(options, &context);
+    return context;
+}
+
+bool generate_discarding_result(sd_ctx_t* context, const sd_img_gen_opt_t* options) {
+    sd_result_t* result = nullptr;
+    const auto status = sd_dart_generate_image_v2(context, options, &result);
+    sd_result_free(result);
+    return status == SD_STATUS_OK;
+}
 
 namespace {
 
@@ -198,8 +237,7 @@ std::atomic<bool (*)()> hold_load{nullptr};
 std::atomic<bool (*)(sd_ctx_t*)> run_generation{nullptr};
 // Images in a successful stand-in result.
 int result_images = 1;
-// free_sd_image_generation_result() calls with a result, and the pixel
-// buffers that it and free_sd_images() freed.
+// The results and images released by the stand-in free function.
 int results_freed = 0;
 int pixels_freed = 0;
 std::atomic<void (*)()> hold_free{nullptr};
@@ -210,11 +248,11 @@ std::atomic<bool> teardown_returned{false};
 std::atomic<int> loads_begun{0};
 std::atomic<int> calls_after_teardown{0};
 // The arguments the stand-ins were last called with.
-std::atomic<const sd_ctx_params_t*> last_load_params{nullptr};
+std::atomic<const sd_ctx_opt_t*> last_load_params{nullptr};
 std::atomic<bool> last_load_batched_cfg{false};
 std::atomic<int> last_load_threads{0};
-std::atomic<const sd_img_gen_params_t*> last_request{nullptr};
-std::atomic<sd_image_generation_result_t**> last_result_out{nullptr};
+std::atomic<const sd_img_gen_opt_t*> last_request{nullptr};
+std::atomic<sd_result_t**> last_result_out{nullptr};
 
 // Teardown blocks a thread that reaches the registry outside a call in
 // flight. This one keeps reaching it, so when its count stops after the
@@ -330,11 +368,10 @@ int test_order() {
     sd_dart_exit_free(name("context-early"));
     CHECK(!sd_dart_exit_untrack(name("context-early")));
     CHECK(!sd_dart_exit_track(name("late"), free_named, SD_DART_EXIT_STAGE_CONTEXT));
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    CHECK(context != nullptr);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = reinterpret_cast<sd_ctx_t*>(1);
+    CHECK(sd_dart_ctx_create_v2(&params, &context) == SD_STATUS_BUSY && !context);
     CHECK(sd_dart_exit_tracked_count() == 0);
-    sd_dart_exit_free(context);
     CHECK(contexts_freed.load() == 0);
     sd_dart_exit_teardown();
     CHECK(recorded() == kStageOrder);
@@ -343,10 +380,10 @@ int test_order() {
 
 int test_repeat() {
     char* object = name("object");
-    sd_ctx_params_t params{};
+    sd_ctx_opt_t params{};
     for (int i = 0; i < 2000; ++i) {
         CHECK(sd_dart_exit_track(object, free_named, SD_DART_EXIT_STAGE_CONTEXT_USER));
-        sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+        sd_ctx_t* context = create_tracked(&params);
         CHECK(sd_dart_exit_tracked_count() == 2);
         sd_dart_exit_free(context);
         sd_dart_exit_free(object);
@@ -412,11 +449,11 @@ int test_nested() {
         CHECK(wait_for_teardown());
         sd_dart_exit_call_begin();
         CHECK(sd_dart_exit_track(inner, free_named, SD_DART_EXIT_STAGE_CONTEXT_USER));
-        sd_ctx_params_t params{};
-        sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+        sd_ctx_opt_t params{};
+        sd_ctx_t* context = create_tracked(&params);
         CHECK(sd_dart_exit_tracked_count() == static_cast<int32_t>(kStageOrder.size()) + 2);
-        sd_img_gen_params_t request{};
-        CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+        sd_img_gen_opt_t request{};
+        CHECK(generate_discarding_result(context, &request));
         sd_dart_exit_free(context);
         sd_dart_exit_free(kUserLate);
         sd_dart_exit_call_end();
@@ -467,9 +504,9 @@ int test_settle() {
 int test_timeout() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(200, 1000);
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    static sd_ctx_t* idle    = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
+    static sd_ctx_t* idle    = create_tracked(&params);
     const int32_t tracked    = static_cast<int32_t>(kStageOrder.size()) + 2;
     CHECK(sd_dart_exit_tracked_count() == tracked);
 
@@ -480,8 +517,8 @@ int test_timeout() {
         return true;
     });
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
     }).detach();
     while (!context->generating.load()) {
         sleep_ms(1);
@@ -537,8 +574,8 @@ int test_timeout_plain() {
 int test_long_work() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(300, 30000);
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     static std::atomic<int> working{0};
     run_generation.store([](sd_ctx_t*) {
         working.fetch_add(1);
@@ -547,8 +584,8 @@ int test_long_work() {
         return true;
     });
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
     }).detach();
     while (working.load() < 1) {
         sleep_ms(1);
@@ -560,8 +597,8 @@ int test_long_work() {
         return true;
     });
     std::thread([] {
-        sd_ctx_params_t late_params{};
-        sd_dart_new_sd_ctx(&late_params);
+        sd_ctx_opt_t late_params{};
+        create_tracked(&late_params);
     }).detach();
     while (working.load() < 2) {
         sleep_ms(1);
@@ -586,8 +623,8 @@ int test_long_work() {
 // everything is freed.
 int test_default_work_wait() {
     track_out_of_stage_order();
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     run_generation.store([](sd_ctx_t*) {
         while (!teardown_requested.load()) {
             sleep_ms(1);
@@ -597,8 +634,8 @@ int test_default_work_wait() {
         return true;
     });
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
     }).detach();
     while (!context->generating.load()) {
         sleep_ms(1);
@@ -644,11 +681,11 @@ int test_default_plain_timeout() {
 // waiting, however long the bounds are.
 int test_idle_no_wait() {
     sd_dart_exit_set_wait_ms(30000, 60000);
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
-    sd_img_gen_params_t request{};
-    CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = create_tracked(&params);
+    CHECK(create_tracked(&params) != nullptr);
+    sd_img_gen_opt_t request{};
+    CHECK(generate_discarding_result(context, &request));
     // Past the time a thread gets to finish what follows its last call.
     sleep_ms(400);
 
@@ -663,8 +700,8 @@ int test_idle_no_wait() {
 // what a caller that tracks nothing gets.
 int test_idle_wait() {
     std::thread([] { sd_dart_exit_call_begin(); }).join();
-    sd_ctx_params_t params{};
-    sd_ctx_t* untracked = new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* untracked = create_raw(&params);
     sd_dart_exit_set_wait_ms(30000, 30000);
     const auto started = std::chrono::steady_clock::now();
     sd_dart_exit_teardown();
@@ -677,8 +714,8 @@ int test_idle_wait() {
 // The same once everything that was tracked has been freed: a call that
 // created or freed a tracked object counts as one only until it returns.
 int test_idle_wait_after_free() {
-    sd_ctx_params_t params{};
-    sd_dart_exit_free(sd_dart_new_sd_ctx(&params));
+    sd_ctx_opt_t params{};
+    sd_dart_exit_free(create_tracked(&params));
     char* object = name("object");
     CHECK(sd_dart_exit_track(object, free_named, SD_DART_EXIT_STAGE_RESOURCE));
     sd_dart_exit_free(object);
@@ -713,8 +750,8 @@ int test_own_call() {
 int test_own_work_call() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(300, 30000);
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = create_tracked(&params);
     static std::atomic<bool> in_call{false};
     std::thread([] {
         sd_dart_exit_call_begin();
@@ -731,8 +768,8 @@ int test_own_work_call() {
         waited.store(elapsed_ms(started));
         return true;
     });
-    sd_img_gen_params_t request{};
-    CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+    sd_img_gen_opt_t request{};
+    CHECK(generate_discarding_result(context, &request));
     CHECK(waited.load() >= 250);
     CHECK(waited.load() < 10000);
     CHECK(recorded().empty());
@@ -742,8 +779,8 @@ int test_own_work_call() {
 int test_blocked() {
     char* object = name("object");
     CHECK(sd_dart_exit_track(object, free_named, SD_DART_EXIT_STAGE_CONTEXT));
-    sd_ctx_params_t params{};
-    static sd_ctx_t* raw = new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* raw = create_raw(&params);
     sd_dart_exit_teardown();
     CHECK(recorded() == std::vector<std::string>({"object"}));
 
@@ -763,13 +800,13 @@ int test_blocked() {
     late([](void* argument) { sd_dart_exit_track(argument, free_named, SD_DART_EXIT_STAGE_CONTEXT); }, object);
     late([](void*) { sd_dart_exit_call_begin(); }, nullptr);
     late([](void*) {
-        sd_ctx_params_t late_params{};
-        sd_dart_new_sd_ctx(&late_params);
+        sd_ctx_opt_t late_params{};
+        create_tracked(&late_params);
     },
          nullptr);
     late([](void*) {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(raw, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(raw, &request);
     },
          nullptr);
 
@@ -858,29 +895,28 @@ int test_late_static() {
 // The context is tracked by the time the creating call returns, freed once
 // whoever frees it, and a failed load tracks nothing.
 int test_context() {
-    sd_ctx_params_t params{};
+    sd_ctx_opt_t params{};
     fail_load.store(true);
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     CHECK(sd_dart_exit_tracked_count() == 0);
     fail_load.store(false);
 
-    sd_ctx_t* first = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* first = create_tracked(&params);
     CHECK(last_load_params.load() == &params);
-    sd_ctx_t* second = sd_dart_new_sd_ctx(&params);
-    sd_ctx_t* raw    = new_sd_ctx(&params);
+    sd_ctx_t* second = create_tracked(&params);
+    sd_ctx_t* raw    = create_raw(&params);
     CHECK(first != nullptr && second != nullptr);
     CHECK(sd_dart_exit_tracked_count() == 2);
 
-    sd_img_gen_params_t request{};
-    sd_image_t* images = nullptr;
-    int count          = 0;
-    CHECK(sd_dart_generate_image(first, &request, &images, &count));
+    sd_img_gen_opt_t request{};
+    sd_result_t* result = nullptr;
+    CHECK(sd_dart_generate_image_v2(first, &request, &result) == SD_STATUS_OK);
     CHECK(last_request.load() == &request && last_result_out.load() != nullptr);
-    CHECK(images != nullptr && count == 1);
-    free_sd_images(images, count);
+    CHECK(result && result->count == 1);
+    sd_result_free(result);
     CHECK(!first->generating.load());
     run_generation.store([](sd_ctx_t*) { return false; });
-    CHECK(!sd_dart_generate_image(first, &request, &images, &count));
+    CHECK(sd_dart_generate_image_v2(first, &request, &result) != SD_STATUS_OK && !result);
 
     sd_dart_exit_free(first);
     CHECK(contexts_freed.load() == 1);
@@ -902,9 +938,9 @@ int test_context() {
 
 // Cancelling reaches a tracked context and nothing else.
 int test_cancel() {
-    sd_ctx_params_t params{};
-    sd_ctx_t* tracked = sd_dart_new_sd_ctx(&params);
-    sd_ctx_t* raw     = new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* tracked = create_tracked(&params);
+    sd_ctx_t* raw     = create_raw(&params);
     static sd_ctx_t generic;
     CHECK(sd_dart_exit_track(&generic, [](void*) {}, SD_DART_EXIT_STAGE_CONTEXT));
 
@@ -939,8 +975,8 @@ int test_context_stage() {
     // Within a stage the latest tracked object goes first, so each of the two
     // would be freed after a context that was tracked in its stage.
     CHECK(sd_dart_exit_track(user, free_and_count_tracked, SD_DART_EXIT_STAGE_CONTEXT_USER));
-    sd_ctx_params_t params{};
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
+    sd_ctx_opt_t params{};
+    CHECK(create_tracked(&params) != nullptr);
     CHECK(sd_dart_exit_track(resource, free_and_count_tracked, SD_DART_EXIT_STAGE_RESOURCE));
     sd_dart_exit_teardown();
     CHECK(tracked_at_free == std::vector<int32_t>({2, 0}));
@@ -956,8 +992,8 @@ int test_free_in_flight() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(30000, 30000);
     start_heartbeat();
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     hold_free.store([] {
         free_started.store(true);
         CHECK(wait_for_teardown());
@@ -991,8 +1027,8 @@ int test_free_in_flight() {
 int test_last_free_in_flight() {
     sd_dart_exit_set_wait_ms(30000, 30000);
     start_heartbeat();
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     hold_free.store([] {
         free_started.store(true);
         CHECK(wait_for_teardown());
@@ -1024,9 +1060,9 @@ int test_last_free_in_flight() {
 // moment, so this scenario is run many times.
 int test_load_race() {
     std::thread([] {
-        sd_ctx_params_t params{};
+        sd_ctx_opt_t params{};
         for (;;) {
-            sd_dart_exit_free(sd_dart_new_sd_ctx(&params));
+            sd_dart_exit_free(create_tracked(&params));
         }
     }).detach();
     while (loads_begun.load() < 1000) {
@@ -1059,8 +1095,8 @@ int test_load_in_flight() {
     });
     static std::atomic<bool> returned{false};
     std::thread([] {
-        sd_ctx_params_t params{};
-        sd_dart_new_sd_ctx(&params);
+        sd_ctx_opt_t params{};
+        create_tracked(&params);
         returned.store(true);
     }).detach();
     while (!load_started.load()) {
@@ -1084,9 +1120,9 @@ int test_generate_in_flight() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(30000, 30000);
     start_heartbeat();
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
+    CHECK(create_tracked(&params) != nullptr);
 
     run_generation.store([](sd_ctx_t* generating) {
         CHECK(wait_for_teardown());
@@ -1106,8 +1142,8 @@ int test_generate_in_flight() {
     });
     static std::atomic<bool> returned{false};
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
         returned.store(true);
     }).detach();
     while (!context->generating.load()) {
@@ -1251,15 +1287,14 @@ int test_device_query_idle() {
 // Backend failures invalidate the whole returned batch and its tracked
 // context, independently of logging level and retained diagnostic history.
 int test_generation_backend_failure() {
-    sd_ctx_params_t params{};
-    sd_img_gen_params_t request{};
+    sd_ctx_opt_t params{};
+    sd_img_gen_opt_t request{};
     result_images = 2;
     // The generation wrapper must enable recording itself, even with logs muted.
     sd_dart_log_set_level(SD_LOG_ERROR + 1);
     for (int level : {SD_LOG_INFO, SD_LOG_ERROR}) {
-        sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-        sd_image_t* images = nullptr;
-        int count = 0;
+        sd_ctx_t* context = create_tracked(&params);
+        sd_result_t* result = nullptr;
         run_generation.store(level == SD_LOG_INFO ? +[](sd_ctx_t*) {
             std::thread([] {
                 upstream_log(SD_LOG_INFO, "ggml - ggml_metal_graph_compute: command buffer 0 failed with status 5");
@@ -1271,87 +1306,76 @@ int test_generation_backend_failure() {
         });
         const int results_before = results_freed;
         const int pixels_before  = pixels_freed;
-        CHECK(!sd_dart_generate_image(context, &request, &images, &count));
-        CHECK(images == nullptr && count == 0);
+        CHECK(sd_dart_generate_image_v2(context, &request, &result) != SD_STATUS_OK);
+        CHECK(result == nullptr);
         CHECK(results_freed == results_before + 1 && pixels_freed == pixels_before + 2);
         CHECK(last_error().find("command buffer 0 failed") != std::string::npos);
         // The context is unusable until disposal/reload; do not call upstream again.
         run_generation.store(+[](sd_ctx_t*) -> bool { CHECK(false); return true; });
-        CHECK(!sd_dart_generate_image(context, &request, &images, &count));
-        CHECK(images == nullptr && count == 0);
+        CHECK(sd_dart_generate_image_v2(context, &request, &result) != SD_STATUS_OK);
+        CHECK(result == nullptr);
         CHECK(last_error().find("recreate") != std::string::npos);
         sd_dart_exit_free(context);
     }
     // A fresh context and ordinary CPU success are unaffected by old failures,
     // ordinary errors, warnings, and cancellation messages.
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* context = create_tracked(&params);
     run_generation.store(+[](sd_ctx_t*) {
         upstream_log(SD_LOG_WARN, "low memory");
         upstream_log(SD_LOG_INFO, "ggml_metal_graph_compute: command buffer 0 aborted");
         upstream_log(SD_LOG_ERROR, "an unrelated optional operation failed");
         return true;
     });
-    sd_image_t* images = nullptr;
-    int count = 0;
-    // A success moves the pixels out of upstream's result and frees the rest.
+    sd_result_t* result = nullptr;
+    // A successful result remains owned by the caller.
     int results_before = results_freed;
     int pixels_before  = pixels_freed;
-    CHECK(sd_dart_generate_image(context, &request, &images, &count));
-    CHECK(images != nullptr && count == 2 && images[0].data != nullptr && images[1].data != nullptr);
-    CHECK(results_freed == results_before + 1 && pixels_freed == pixels_before);
-    free_sd_images(images, count);
+    CHECK(sd_dart_generate_image_v2(context, &request, &result) == SD_STATUS_OK);
+    CHECK(result && result->count == 2);
+    CHECK(results_freed == results_before && pixels_freed == pixels_before);
+    sd_result_free(result);
     CHECK(pixels_freed == pixels_before + 2);
-    // A caller that takes no images still gets the result freed.
+    // A caller can release the result without taking any images.
     pixels_before = pixels_freed;
-    CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+    CHECK(generate_discarding_result(context, &request));
     CHECK(pixels_freed == pixels_before + 2);
     // Upstream failure must also discard any partially returned batch.
     run_generation.store(+[](sd_ctx_t*) { return false; });
-    CHECK(!sd_dart_generate_image(context, &request, &images, &count));
-    CHECK(images == nullptr && count == 0);
+    CHECK(sd_dart_generate_image_v2(context, &request, &result) != SD_STATUS_OK);
+    CHECK(result == nullptr);
     run_generation.store(nullptr);
-    CHECK(sd_dart_generate_image(context, &request, &images, &count));
+    CHECK(sd_dart_generate_image_v2(context, &request, &result) == SD_STATUS_OK);
     CHECK(last_error().empty());
-    free_sd_images(images, count);
+    sd_result_free(result);
     // The already-poisoned backend diagnostic is also a failure signal.
     run_generation.store(+[](sd_ctx_t*) {
         upstream_log(SD_LOG_ERROR, "ggml_metal_graph_compute: backend is in error state from a previous command buffer failure - recreate the backend to recover");
         return true;
     });
-    CHECK(!sd_dart_generate_image(context, &request, &images, &count));
-    CHECK(images == nullptr && count == 0);
+    CHECK(sd_dart_generate_image_v2(context, &request, &result) != SD_STATUS_OK);
+    CHECK(result == nullptr);
     sd_dart_exit_free(context);
-    context = sd_dart_new_sd_ctx(&params);
+    context = create_tracked(&params);
     run_generation.store(+[](sd_ctx_t*) {
         upstream_log(SD_LOG_INFO, "ggml_metal_graph_compute: command buffer 0 failed with status 5");
         for (int i = 0; i < 64; ++i) upstream_log(SD_LOG_ERROR, "later error");
         return true;
     });
     results_before = results_freed;
-    CHECK(!sd_dart_generate_image(context, &request, &images, nullptr));
-    CHECK(images == nullptr && results_freed == results_before + 1);
+    CHECK(sd_dart_generate_image_v2(context, &request, &result) != SD_STATUS_OK);
+    CHECK(result == nullptr && results_freed == results_before + 1);
     CHECK(last_error().find("recreate") != std::string::npos);
     sd_dart_exit_free(context);
     CHECK(sd_dart_exit_tracked_count() == 0);
     return 0;
 }
 
-// A success with no images to take is a failure: the result is freed and the
-// outputs are cleared. calloc() failure takes the same path but cannot be
-// forced portably, since macOS and Linux overcommit.
-int test_generation_without_images() {
-    sd_ctx_params_t params{};
-    sd_img_gen_params_t request{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    run_generation.store(nullptr);
-    result_images      = 0;
-    sd_image_t* images = reinterpret_cast<sd_image_t*>(1);
-    int count          = 7;
-    const int results_before = results_freed;
-    CHECK(!sd_dart_generate_image(context, &request, &images, &count));
-    CHECK(images == nullptr && count == 0);
-    CHECK(results_freed == results_before + 1);
-    result_images = 1;
+int test_generation_requires_output() {
+    sd_ctx_opt_t options{};
+    sd_img_gen_opt_t request{};
+    sd_ctx_t* context = create_tracked(&options);
+    CHECK(sd_dart_generate_image_v2(context, &request, nullptr) == SD_STATUS_INVALID_ARGUMENT);
+    CHECK(last_error().find("result_out") != std::string::npos);
     sd_dart_exit_free(context);
     return 0;
 }
@@ -1359,14 +1383,11 @@ int test_generation_without_images() {
 // A call that fails leaves the reason upstream logged for it with the thread
 // that made the call, once the recorder is enabled.
 int test_last_error() {
-    sd_ctx_params_t params{};
-    sd_img_gen_params_t request{};
+    sd_ctx_opt_t params{};
+    sd_img_gen_opt_t request{};
     fail_load.store(true);
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
     CHECK(last_error().empty());
-
-    sd_dart_log_enable();
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     const std::string reason = "model_loader.cpp:1 - tensor 'x' not in model metadata\n"
                                "diffusion_engine.cpp:2 - new_sd_ctx_t failed";
     CHECK(last_error() == reason);
@@ -1375,23 +1396,23 @@ int test_last_error() {
     std::thread([&] {
         CHECK(last_error().empty());
         fail_load.store(false);
-        sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+        sd_ctx_t* context = create_tracked(&params);
         CHECK(context != nullptr && last_error().empty());
         sd_dart_exit_free(context);
     }).join();
     CHECK(last_error() == reason);
 
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* context = create_tracked(&params);
     CHECK(context != nullptr && last_error().empty());
     run_generation.store([](sd_ctx_t*) { return false; });
-    CHECK(!sd_dart_generate_image(context, &request, nullptr, nullptr));
+    CHECK(!generate_discarding_result(context, &request));
     CHECK(last_error() == "diffusion_engine.cpp:3 - generate_image failed");
     run_generation.store(nullptr);
-    CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+    CHECK(generate_discarding_result(context, &request));
     CHECK(last_error().empty());
     // A call that is not a load or a generation leaves it alone.
     run_generation.store([](sd_ctx_t*) { return false; });
-    CHECK(!sd_dart_generate_image(context, &request, nullptr, nullptr));
+    CHECK(!generate_discarding_result(context, &request));
     sd_dart_exit_free(context);
     CHECK(last_error() == "diffusion_engine.cpp:3 - generate_image failed");
 
@@ -1464,8 +1485,8 @@ int test_log_at_exit() {
     while (!log_thread_started.load()) {
         sleep_ms(1);
     }
-    sd_ctx_params_t params{};
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
+    sd_ctx_opt_t params{};
+    CHECK(create_tracked(&params) != nullptr);
     return kNotChecked;
 }
 
@@ -1486,8 +1507,8 @@ int test_exit_in_flight() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(30000, 30000);
     start_heartbeat();
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     run_generation.store([](sd_ctx_t* generating) {
         CHECK(wait_for_teardown());
         while (generating->cancel.load() != SD_CANCEL_ALL) {
@@ -1499,8 +1520,8 @@ int test_exit_in_flight() {
         return false;
     });
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
         exit_call_returned.store(true);
     }).detach();
     while (!context->generating.load()) {
@@ -1570,12 +1591,12 @@ void wait_for_call_in_flight() {
 // A generation in flight when the process exits.
 int test_exit_ends_process_in_generation() {
     return exit_ends_process([] {
-        sd_ctx_params_t params{};
-        static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+        sd_ctx_opt_t params{};
+        static sd_ctx_t* context = create_tracked(&params);
         run_generation.store([](sd_ctx_t*) { return stay_in_call(); });
         std::thread([] {
-            sd_img_gen_params_t request{};
-            sd_dart_generate_image(context, &request, nullptr, nullptr);
+            sd_img_gen_opt_t request{};
+            generate_discarding_result(context, &request);
         }).detach();
         wait_for_call_in_flight();
     });
@@ -1586,8 +1607,8 @@ int test_exit_ends_process_in_load() {
     return exit_ends_process([] {
         hold_load.store(stay_in_call);
         std::thread([] {
-            sd_ctx_params_t params{};
-            sd_dart_new_sd_ctx(&params);
+            sd_ctx_opt_t params{};
+            create_tracked(&params);
         }).detach();
         wait_for_call_in_flight();
     });
@@ -1618,11 +1639,11 @@ int test_exit_ends_process_in_marked_call() {
 // call, with no other call in flight: exit() goes on to the host's handlers.
 int test_exit_from_own_call() {
     CHECK(at_exit([] { std::_Exit(0); }));
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = create_tracked(&params);
     run_generation.store([](sd_ctx_t*) -> bool { std::exit(kExitStatus); });
-    sd_img_gen_params_t request{};
-    sd_dart_generate_image(context, &request, nullptr, nullptr);
+    sd_img_gen_opt_t request{};
+    generate_discarding_result(context, &request);
     return 1;
 }
 
@@ -1651,13 +1672,13 @@ void expect_driver_handlers(int count) {
 // latest first, and the wait still runs before the driver's.
 int test_exit_after_driver_load() {
     expect_driver_handlers(1);
-    sd_ctx_params_t params{};
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
+    sd_ctx_opt_t params{};
+    CHECK(create_tracked(&params) != nullptr);
     hold_load.store([] {
         CHECK(at_exit(driver_exit_handler));
         return true;
     });
-    CHECK(sd_dart_new_sd_ctx(&params) != nullptr);
+    CHECK(create_tracked(&params) != nullptr);
     return kNotChecked;
 }
 
@@ -1683,10 +1704,10 @@ int test_exit_idle_after_call() {
             std::_Exit(1);
         }
     }));
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
-    sd_img_gen_params_t request{};
-    CHECK(sd_dart_generate_image(context, &request, nullptr, nullptr));
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = create_tracked(&params);
+    sd_img_gen_opt_t request{};
+    CHECK(generate_discarding_result(context, &request));
     main_returned = std::chrono::steady_clock::now();
     return kNotChecked;
 }
@@ -1709,8 +1730,8 @@ void join_host_worker() {
 int test_exit_refuses_late_calls() {
     alarm(30);
     CHECK(check_at_exit(join_host_worker));
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     CHECK(sd_dart_gpu_device_count() == 1);
     static char other[] = "other";
     host_worker = new std::thread([] {
@@ -1733,16 +1754,16 @@ int test_exit_in_fork_child() {
     // The child's own exit handler, older than the library's: registered here
     // and copied by fork(). It runs when the child's exit() goes on.
     CHECK(at_exit([] { std::_Exit(kExitStatus); }));
-    sd_ctx_params_t params{};
-    static sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    static sd_ctx_t* context = create_tracked(&params);
     run_generation.store([](sd_ctx_t*) -> bool {
         for (;;) {
             sleep_ms(1000);
         }
     });
     std::thread([] {
-        sd_img_gen_params_t request{};
-        sd_dart_generate_image(context, &request, nullptr, nullptr);
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
     }).detach();
     while (!context->generating.load()) {
         sleep_ms(1);
@@ -1819,7 +1840,8 @@ void ggml_backend_dev_memory(ggml_backend_dev_t, size_t* free, size_t* total) {
     *total = 2;
 }
 
-void sd_set_log_callback(sd_log_cb_t callback, void*) {
+void sd_set_log_callback(sd_log_cb_t callback, void*, bool output_thread) {
+    CHECK(!output_thread);
     log_callback.store(callback);
 }
 
@@ -1829,29 +1851,67 @@ void ggml_log_set(ggml_log_callback, void*) {
 void sd_set_backend_eval_callback(sd_graph_eval_callback_t, void*) {
 }
 
-sd_ctx_t* new_sd_ctx(const sd_ctx_params_t* sd_ctx_params) {
+const char* sd_get_last_error() {
+    return "";
+}
+
+sd_status_t sd_ctx_create(const sd_ctx_opt_t* options, sd_ctx_t** out) {
+    CHECK(out);
+    *out = new sd_ctx_t;
+    (*out)->options = *options;
+    (*out)->execution.batched_cfg = options->batched_cfg;
+    last_load_params.store(options);
+    return SD_STATUS_OK;
+}
+
+void sd_dart_ctx_settings_impl(const sd_ctx_t* context, bool* max_vram, bool* auto_fit,
+                               bool* params_backend, bool* backend) {
+    const auto& options = context->options;
+    *max_vram = options.max_vram && *options.max_vram;
+    *params_backend = options.params_backend && *options.params_backend;
+    *backend = options.backend && *options.backend;
+    *auto_fit = options.auto_fit;
+}
+
+sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(sd_ctx_t* context) {
+    return &context->execution;
+}
+
+bool sd_dgl_ctx_set(sd_dgl_ctx_t* execution, const char* name, const char* value) {
+    CHECK(std::strcmp(name, "batched_cfg") == 0 && std::strcmp(value, "false") == 0);
+    execution->batched_cfg = false;
+    return true;
+}
+
+void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t*) {}
+
+sd_status_t sd_dart_progress_attach(sd_ctx_t*) {
+    return SD_STATUS_OK;
+}
+
+sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* context, bool* control_net) {
+    *control_net = false;
     loads_begun.fetch_add(1);
     calls_after_teardown.fetch_add(teardown_returned.load() ? 1 : 0);
-    last_load_params.store(sd_ctx_params);
-    last_load_batched_cfg.store(sd_ctx_params->batched_cfg);
-    last_load_threads.store(sd_ctx_params->n_threads);
+    last_load_batched_cfg.store(context->execution.batched_cfg);
+    last_load_threads.store(context->options.n_threads);
     if (bool (*hold)() = hold_load.load()) {
         hold();
     }
     if (fail_load.load()) {
-        // Upstream's loader logs from its own threads.
         std::thread([] { upstream_log(SD_LOG_ERROR, "model_loader.cpp:1 - tensor 'x' not in model metadata"); }).join();
         upstream_log(SD_LOG_ERROR, "diffusion_engine.cpp:2 - new_sd_ctx_t failed");
-        return nullptr;
+        return SD_STATUS_LOAD_FAILED;
     }
-    return new sd_ctx_t();
+    context->prepared = true;
+    return SD_STATUS_OK;
 }
 
-sd_ctx_t* sd_dart_new_sd_ctx_intrinsic_tiny_impl(const sd_ctx_params_t* params) {
-    return new_sd_ctx(params);
-}
-
-void free_sd_ctx(sd_ctx_t* sd_ctx) {
+void sd_ctx_free(sd_ctx_t* sd_ctx) {
+    if (!sd_ctx->prepared) {
+        delete sd_ctx;
+        return;
+    }
     CHECK(!sd_ctx->generating.load());
     calls_after_teardown.fetch_add(teardown_returned.load() ? 1 : 0);
     if (void (*hold)() = hold_free.load()) {
@@ -1863,34 +1923,24 @@ void free_sd_ctx(sd_ctx_t* sd_ctx) {
     delete sd_ctx;
 }
 
-bool generate_image(sd_ctx_t* sd_ctx,
-                    const sd_img_gen_params_t* sd_img_gen_params,
-                    sd_image_generation_result_t** result_out) {
-    last_request.store(sd_img_gen_params);
-    last_result_out.store(result_out);
-    CHECK(result_out != nullptr);
-    *result_out = nullptr;
-    sd_ctx->cancel.store(SD_CANCEL_RESET);
-    sd_ctx->generating.store(true);
+sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+    last_request.store(options);
+    last_result_out.store(out);
+    CHECK(out != nullptr);
+    *out = nullptr;
+    context->cancel.store(SD_CANCEL_RESET);
+    context->generating.store(true);
     bool ok = true;
     if (bool (*run)(sd_ctx_t*) = run_generation.load()) {
-        ok = run(sd_ctx);
-    }
-    if (!ok) {
-        upstream_log(SD_LOG_ERROR, "diffusion_engine.cpp:3 - generate_image failed");
+        ok = run(context);
     }
     if (ok) {
-        auto* result  = static_cast<sd_image_generation_result_t*>(calloc(1, sizeof(sd_image_generation_result_t)));
-        result->items = static_cast<sd_image_result_t*>(calloc(result_images, sizeof(sd_image_result_t)));
-        result->count = result_images;
-        for (int i = 0; i < result_images; ++i) {
-            result->items[i].image.data      = static_cast<uint8_t*>(malloc(16));
-            result->items[i].generation_info = static_cast<char*>(calloc(1, 3));
-        }
-        *result_out = result;
+        *out = new sd_result{result_images};
+    } else {
+        upstream_log(SD_LOG_ERROR, "diffusion_engine.cpp:3 - generate_image failed");
     }
-    sd_ctx->generating.store(false);
-    return ok;
+    context->generating.store(false);
+    return ok ? SD_STATUS_OK : SD_STATUS_GENERATION_FAILED;
 }
 
 void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
@@ -1898,35 +1948,20 @@ void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     sd_ctx->cancel_requests.fetch_add(1);
 }
 
-void free_sd_images(sd_image_t* images, int count) {
-    CHECK(images != nullptr && count > 0);
-    for (int i = 0; i < count; ++i) {
-        pixels_freed += images[i].data != nullptr ? 1 : 0;
-        free(images[i].data);
+void sd_result_free(sd_result_t* result) {
+    if (result) {
+        ++results_freed;
+        pixels_freed += result->count;
+        delete result;
     }
-    free(images);
 }
 
-void free_sd_image_generation_result(sd_image_generation_result_t* result) {
-    if (result == nullptr) return;
-    ++results_freed;
-    for (int i = 0; i < result->count; ++i) {
-        pixels_freed += result->items[i].image.data != nullptr ? 1 : 0;
-        free(result->items[i].image.data);
-        free(result->items[i].generation_info);
-    }
-    free(result->items);
-    free(result);
-}
-
-// A Metal build loads with batched CFG off from a copy of the caller's
-// parameters; any other build passes them through.
 int test_vram_load_guard() {
-    sd_ctx_params_t params{};
+    sd_ctx_opt_t params{};
     params.max_vram = "1";
     sd_dart_log_set_level(SD_LOG_ERROR + 1);
     auto before = loads_begun.load();
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     CHECK(loads_begun.load() == before);
     CHECK(sd_dart_exit_tracked_count() == 0);
     CHECK(last_error().find("auto_fit=true") != std::string::npos);
@@ -1937,13 +1972,13 @@ int test_vram_load_guard() {
     params.backend = "gpu";
     for (const char* placement : {"gpu", "cpu", "diffusion=gpu"}) {
         params.params_backend = placement;
-        CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+        CHECK(create_tracked(&params) == nullptr);
         CHECK(loads_begun.load() == before);
         CHECK(sd_dart_exit_tracked_count() == 0);
         CHECK(last_error().find("empty params_backend") != std::string::npos);
     }
     params.params_backend = "";
-    sd_ctx_t* explicit_context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* explicit_context = create_tracked(&params);
     CHECK(explicit_context != nullptr);
     CHECK(last_error().empty());
     sd_dart_exit_free(explicit_context);
@@ -1951,40 +1986,40 @@ int test_vram_load_guard() {
     params.backend = nullptr;
     params.params_backend = nullptr;
     test_device_type = GGML_BACKEND_DEVICE_TYPE_IGPU;
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     CHECK(loads_begun.load() == before);
     CHECK(last_error().find("explicit backend") != std::string::npos);
     params.backend = "";
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     CHECK(loads_begun.load() == before);
 
     // Explicit auto-fit planning, a discrete default GPU and no budget remain
     // admitted, and a rejected call must not poison a later successful load.
     params.backend = "gpu";
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* context = create_tracked(&params);
     CHECK(context != nullptr && loads_begun.load() == before + 1);
     CHECK(last_error().empty());
     sd_dart_exit_free(context);
     params.backend = nullptr;
     test_device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
-    context = sd_dart_new_sd_ctx(&params);
+    context = create_tracked(&params);
     CHECK(context != nullptr && loads_begun.load() == before + 2);
     sd_dart_exit_free(context);
     // A CPU-only registry does not have the unplanned integrated-GPU path.
     test_device_type = GGML_BACKEND_DEVICE_TYPE_CPU;
-    context = sd_dart_new_sd_ctx(&params);
+    context = create_tracked(&params);
     CHECK(context != nullptr);
     sd_dart_exit_free(context);
     test_device_type = GGML_BACKEND_DEVICE_TYPE_GPU;
     hold_query.store(+[] { throw std::runtime_error("registry unavailable"); });
-    CHECK(sd_dart_new_sd_ctx(&params) == nullptr);
+    CHECK(create_tracked(&params) == nullptr);
     CHECK(last_error().find("Cannot inspect") != std::string::npos);
     hold_query.store(nullptr);
     params.auto_fit = false;
     params.params_backend = "gpu";
     for (const char* budget : {static_cast<const char*>(nullptr), ""}) {
         params.max_vram = budget;
-        context = sd_dart_new_sd_ctx(&params);
+        context = create_tracked(&params);
         CHECK(context != nullptr);
         sd_dart_exit_free(context);
     }
@@ -1993,23 +2028,23 @@ int test_vram_load_guard() {
 }
 
 int test_batched_cfg() {
-    sd_ctx_params_t params{};
+    sd_ctx_opt_t params{};
     params.n_threads   = 3;
     params.batched_cfg = true;
-    sd_ctx_t* batched  = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* batched  = create_tracked(&params);
     CHECK(batched != nullptr);
     CHECK(sd_dart_exit_tracked_count() == 1);
     CHECK(params.batched_cfg);
     CHECK(last_load_threads.load() == 3);
 #if SD_DART_METAL
-    CHECK(last_load_params.load() != &params);
+    CHECK(last_load_params.load() == &params);
     CHECK(!last_load_batched_cfg.load());
 #else
     CHECK(last_load_params.load() == &params);
     CHECK(last_load_batched_cfg.load());
 #endif
     params.batched_cfg  = false;
-    sd_ctx_t* unbatched = sd_dart_new_sd_ctx(&params);
+    sd_ctx_t* unbatched = create_tracked(&params);
     CHECK(last_load_params.load() == &params);
     CHECK(!last_load_batched_cfg.load());
     sd_dart_exit_free(unbatched);
@@ -2057,7 +2092,7 @@ int main(int argc, char** argv) {
         {"device-query-idle", test_device_query_idle},
         {"last-error", test_last_error},
         {"generation-backend-failure", test_generation_backend_failure},
-        {"generation-without-images", test_generation_without_images},
+        {"generation-without-images", test_generation_requires_output},
         {"log-at-exit", test_log_at_exit},
         {"batched-cfg", test_batched_cfg},
         {"vram-load-guard", test_vram_load_guard},

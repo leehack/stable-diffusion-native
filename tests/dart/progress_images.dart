@@ -60,25 +60,20 @@ void worker((SendPort, String, List<int>) arguments) {
   });
 }
 
-List<String> reportsOfOneCall(int images, int steps, int tiles) => [
+List<String> reportsOfOneCall(int images, int steps) => [
   for (var image = 0; image < images; image++)
     for (var step = 0; step <= steps; step++) '$step/$steps',
-  if (tiles > 0)
-    for (var image = 0; image < images; image++) ...[
-      for (var tile = 0; tile <= tiles; tile++) '$tile/$tiles',
-      '$tiles/$tiles',
-    ],
 ];
 
 Future<void> main(List<String> arguments) async {
   final libraryPath = arguments[0];
   final consumer = arguments[1];
   final numbers = [for (final text in arguments.skip(2)) int.parse(text)];
-  final [images, steps, _, tiles, _, pollMs] = numbers;
+  final [images, steps, _, _, _, pollMs] = numbers;
 
   final library = DynamicLibrary.open(libraryPath);
   library.lookupFunction<Void Function(), void Function()>(
-    'sd_dart_progress_enable',
+    'stress_enable_progress',
   )();
   final read = library
       .lookupFunction<
@@ -103,7 +98,7 @@ Future<void> main(List<String> arguments) async {
   await inbox.moveNext();
   final commands = inbox.current as SendPort;
 
-  final expected = reportsOfOneCall(images, steps, tiles);
+  final expected = reportsOfOneCall(images, steps);
   for (var call = 0; call < 2; call++) {
     final seen = <String>[];
     read(0, nullptr, 0, latest);

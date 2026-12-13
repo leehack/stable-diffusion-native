@@ -1,4 +1,4 @@
-"""Model-free ABI and version-selection controls for the fixed 1104 refresh.
+"""Model-free ABI and version-selection controls for the fixed 1236 refresh.
 
 Historical allocator backports remain executable controls. These checks prove
 source selection and layouts, never iOS footprint or retirement.
@@ -15,7 +15,8 @@ UPSTREAM = ROOT / "third_party/stable-diffusion.cpp"
 GGML = UPSTREAM / "ggml"
 OLD_SD = "be486498eadc29dc3cd234d944c2180ed42b1415"
 OLD_GGML = "a5915eb0e47adef21c3f25b889a008925ea838c2"
-NEW_GGML = "eeda9ec48fc84a3df0bb9dcc19ae9053075a2539"
+PREVIOUS_GGML = "eeda9ec48fc84a3df0bb9dcc19ae9053075a2539"
+NEW_GGML = "5db9ef67837ac4595b7d1470ef8070bf6c69b0f3"
 FILES = ("src/ggml.c", "src/ggml-metal/ggml-metal-device.m")
 
 
@@ -34,7 +35,9 @@ class UpstreamRefreshTest(unittest.TestCase):
                 dest = source / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(GGML / name, dest)
-            for revision, expected in ((OLD_GGML, "backport"), (NEW_GGML, "upstream-experimental")):
+            for revision, expected in ((OLD_GGML, "backport"),
+                                       (PREVIOUS_GGML, "upstream-experimental"),
+                                       (NEW_GGML, "upstream-experimental")):
                 result = self.selection(revision, source)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn("SELECTED=" + expected, result.stdout)
@@ -85,21 +88,34 @@ class UpstreamRefreshTest(unittest.TestCase):
                 self.assertEqual(old, path.read_bytes())
 
     @unittest.skipUnless(shutil.which("c++"), "requires C++ compiler")
-    def test_compiled_old_and_candidate_generation_layouts(self):
+    def test_old_layout_and_candidate_opaque_api(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
             old = subprocess.check_output(["git", "-C", str(UPSTREAM), "show",
-                                           f"{OLD_SD}:include/stable-diffusion.h"])
-            for label, header, expected in (("old", old, "336 552 592"),
-                                             ("candidate", (UPSTREAM / "include/stable-diffusion.h").read_bytes(),
-                                              "336 560 592")):
-                include = work / label
-                include.mkdir()
-                (include / "stable-diffusion.h").write_bytes(header)
-                source = include / "layout.cpp"
-                source.write_text('#include "stable-diffusion.h"\n#include <cstdio>\n'
-                                  'int main() { std::printf("%zu %zu %zu", sizeof(sd_ctx_params_t), '
-                                  'sizeof(sd_img_gen_params_t), sizeof(sd_vid_gen_params_t)); }\n')
-                binary = include / "layout"
-                subprocess.run(["c++", "-std=c++17", str(source), "-o", str(binary)], check=True)
-                self.assertEqual(expected, subprocess.check_output([str(binary)], text=True))
+                                          f"{OLD_SD}:include/stable-diffusion.h"])
+            (work / "old.h").write_bytes(old)
+            source = work / "layout.cpp"
+            source.write_text(
+                '#include "old.h"\n'
+                'static_assert(sizeof(sd_ctx_params_t) == 336);\n'
+                'static_assert(sizeof(sd_img_gen_params_t) == 552);\n'
+                'static_assert(sizeof(sd_vid_gen_params_t) == 592);\n'
+            )
+            subprocess.run(["c++", "-std=c++17", "-fsyntax-only", str(source)], check=True)
+            source.write_text(
+                '#include "sd_dart_wrapper.h"\n'
+                '#include <type_traits>\n'
+                'static_assert(std::is_same_v<sd_ctx_opt_t, sd_opt_t>);\n'
+                'static_assert(std::is_same_v<decltype(&sd_ctx_create), '
+                'sd_status_t (*)(const sd_ctx_opt_t*, sd_ctx_t**)>);\n'
+                'static_assert(std::is_same_v<decltype(&sd_dart_generate_image_v2), '
+                'sd_status_t (*)(sd_ctx_t*, const sd_img_gen_opt_t*, sd_result_t**)>);\n'
+            )
+            subprocess.run(["c++", "-std=c++17", "-fsyntax-only", f"-I{UPSTREAM / 'include'}",
+                            f"-I{ROOT / 'src'}", str(source)], check=True)
+            source.write_text('#include "stable-diffusion.h"\nstatic_assert(sizeof(sd_ctx_params_t) == 336);\n')
+            old_against_candidate = subprocess.run(["c++", "-std=c++17", "-fsyntax-only",
+                                                    f"-I{UPSTREAM / 'include'}", str(source)],
+                                                   capture_output=True, text=True)
+            self.assertNotEqual(0, old_against_candidate.returncode)
+            self.assertIn("sd_ctx_params_t", old_against_candidate.stderr)

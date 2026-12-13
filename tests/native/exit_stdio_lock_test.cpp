@@ -18,8 +18,8 @@ int main() {
     static char buffer[4096];
     setvbuf(stdout, buffer, _IOFBF, sizeof(buffer));
     fputs("BUFFERED_HOST_OUTPUT", stdout);
-    sd_ctx_params_t params{};
-    sd_ctx_t* context = sd_dart_new_sd_ctx(&params);
+    sd_ctx_opt_t params{};
+    sd_ctx_t* context = create_tracked(&params);
     CHECK(context != nullptr);
     lock_worker = new std::thread([] {
         sd_dart_exit_call_begin();

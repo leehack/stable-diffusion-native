@@ -52,8 +52,6 @@ void free_llama_object(void*) {
     report("freed by libllamadart\n");
 }
 
-void quiet_log(enum sd_log_level_t, const char*, void*) {}
-void quiet_progress(int, int, float, void*) {}
 
 }  // namespace
 
@@ -81,14 +79,16 @@ int main(int argc, char** argv) {
     const auto llama_count    = symbol<Count>(llama, "llama_dart_exit_tracked_count");
     const auto llama_teardown = symbol<Teardown>(llama, "llama_dart_exit_teardown");
 
-    symbol<void (*)(sd_log_cb_t, void*)>(sd, "sd_set_log_callback")(quiet_log, nullptr);
-    symbol<void (*)(sd_progress_cb_t, void*)>(sd, "sd_set_progress_callback")(quiet_progress, nullptr);
-    sd_ctx_params_t params;
-    symbol<void (*)(sd_ctx_params_t*)>(sd, "sd_ctx_params_init")(&params);
-    params.model_path = argv[5];
-    params.taesd_path = argv[5];
-    params.backend    = std::strcmp(argv[6], "default") == 0 ? nullptr : argv[6];
-    params.eager_load = true;
+    symbol<void (*)()>(sd, "sd_dart_log_enable")();
+    symbol<void (*)()>(sd, "sd_dart_progress_enable")();
+    auto* options = symbol<sd_ctx_opt_t* (*)()>(sd, "sd_ctx_opt_create")();
+    CHECK(options != nullptr);
+    const auto set_string = symbol<sd_status_t (*)(sd_opt_t*, const char*, const char*)>(sd, "sd_opt_set_string");
+    CHECK(set_string(options, "model_path", argv[5]) == SD_STATUS_OK);
+    CHECK(set_string(options, "taesd_path", argv[5]) == SD_STATUS_OK);
+    if (std::strcmp(argv[6], "default") != 0)
+        CHECK(set_string(options, "backend", argv[6]) == SD_STATUS_OK);
+    CHECK(symbol<sd_status_t (*)(sd_opt_t*, const char*, bool)>(sd, "sd_opt_set_bool")(options, "eager_load", true) == SD_STATUS_OK);
 
     static char sd_object[]    = "sd";
     static char llama_object[] = "llama";
@@ -98,7 +98,10 @@ int main(int argc, char** argv) {
         CHECK(llama_track(llama_object, free_llama_object, 0));
     }
     CHECK(sd_track(sd_object, free_sd_object, SD_DART_EXIT_STAGE_RESOURCE));
-    CHECK(symbol<sd_ctx_t* (*)(const sd_ctx_params_t*)>(sd, "sd_dart_new_sd_ctx")(&params) != nullptr);
+    sd_ctx_t* context = nullptr;
+    const auto create = symbol<sd_status_t (*)(const sd_ctx_opt_t*, sd_ctx_t**)>(sd, "sd_dart_ctx_create_v2");
+    CHECK(create(options, &context) == SD_STATUS_OK && context != nullptr);
+    symbol<void (*)(sd_opt_t*)>(sd, "sd_opt_free")(options);
     if (!sd_first) {
         CHECK(llama_track(llama_object, free_llama_object, 0));
     }

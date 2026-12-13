@@ -321,7 +321,7 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
         self.check_scenarios(REAL_MODEL, REAL_MODEL_SIZE)
 
     def test_untracked_context_shows_whether_metal_aborts(self) -> None:
-        """The control: a context from new_sd_ctx() is left alone, as before.
+        """The control: a context from sd_ctx_create() is left alone, as before.
 
         ggml-metal then aborts at exit where Metal residency sets are live. A
         clean exit is not a failure of this repository, but it means the
@@ -332,6 +332,8 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
         if result.returncode == 0:
             message = ("an untracked context exited cleanly: no Metal residency set was live, "
                        "so the Metal abort at exit was not exercised on this machine")
+            if os.environ.get("SD_REQUIRE_METAL_GENERATION"):
+                self.fail(message + "\n" + result.stdout + result.stderr)
             print(f"::warning title=exit teardown::{message}" if os.environ.get("GITHUB_ACTIONS")
                   else f"note: {message}", flush=True)
             return
