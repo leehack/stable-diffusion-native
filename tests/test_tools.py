@@ -330,7 +330,6 @@ class BuildMetadataTest(unittest.TestCase):
             work = root / "build" / target.name
             work.mkdir(parents=True)
             (work / "sd_native_applied_patches.txt").write_text("")
-            (work / "sd_native_apple_allocator_selection.txt").write_text("upstream")
             library = work / target.library
             library.write_bytes(b"unchanged runtime bytes")
             with patch.multiple(build, BUILD_ROOT=root / "build", BIN_ROOT=root / "bin", HEADERS=[]), \

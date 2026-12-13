@@ -22,12 +22,11 @@ jobs:
           # The wrapper tests compile against upstream's and ggml's headers.
           submodules: recursive
       - name: Fetch exact historical source controls
-        # checkout may initialize shallow submodules. These immutable objects
-        # supply the old ABI and per-carry allocator negatives; never fetch
-        # a moving branch or silently skip them when absent.
+        # checkout may initialize shallow submodules. This immutable object
+        # supplies the old ABI; never fetch a moving branch or silently skip
+        # it when absent.
         run: |
           git -C third_party/stable-diffusion.cpp fetch --depth=1 origin be486498eadc29dc3cd234d944c2180ed42b1415
-          git -C third_party/stable-diffusion.cpp/ggml fetch --depth=1 origin a5915eb0e47adef21c3f25b889a008925ea838c2
       - run: python3 -m unittest discover -s tests -v
 
   dart-vm:
@@ -56,12 +55,11 @@ jobs:
           # The wrapper tests compile against upstream's and ggml's headers.
           submodules: recursive
       - name: Fetch exact historical source controls
-        # checkout may initialize shallow submodules. These immutable objects
-        # supply the old ABI and per-carry allocator negatives; never fetch
-        # a moving branch or silently skip them when absent.
+        # checkout may initialize shallow submodules. This immutable object
+        # supplies the old ABI; never fetch a moving branch or silently skip
+        # it when absent.
         run: |
           git -C third_party/stable-diffusion.cpp fetch --depth=1 origin be486498eadc29dc3cd234d944c2180ed42b1415
-          git -C third_party/stable-diffusion.cpp/ggml fetch --depth=1 origin a5915eb0e47adef21c3f25b889a008925ea838c2
       - run: python3 -m unittest discover -s tests -v
       - uses: dart-lang/setup-dart@v1
         if: ${{ !cancelled() }}

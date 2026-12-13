@@ -660,8 +660,9 @@ U8 `[C,W,H]` tensors from an owned image result. Generation metadata can
 contain prompts and model paths.
 
 The [carry inventory](patches/README.md) records the changes applied to each
-target. The protected Apple allocator selection uses reviewed upstream
-sources while the two backports remain pending the physical iOS comparison.
+target. The Apple host-buffer allocator backports are retired: the pinned ggml
+has the same `vm_allocate` code, and
+[the physical iOS comparison](docs/upstream_1236_qualification.md) passed.
 Metal builds keep the unbatched CFG guard for the
 [batch-2 GROUP_NORM defect](https://github.com/leejet/stable-diffusion.cpp/issues/2149).
 
