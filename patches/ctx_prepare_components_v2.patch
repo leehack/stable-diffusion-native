@@ -1,0 +1,64 @@
+diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
+--- a/src/api/generation_program.cpp
++++ b/src/api/generation_program.cpp
+@@ -1,4 +1,6 @@
+ #include "api/generation_program.h"
++
++#include "api/api.h"
+
+ #include <algorithm>
+ #include <cmath>
+@@ -209,6 +211,33 @@
+                  {"text_options", arguments(text_options)},
+                  {"vae_loader", tae ? "load_tae" : "load_vae"},
+                  {"vae_options", arguments(vae_options)}}};
++    }
++
++    static void prepare_components(GenerationContext& context, bool& control_net) {
++        GenerationRun request(context);
++        FileAccessScope access(context.execution.file_access);
++        const auto& definition = context.model.definition(context);
++        if (!supports_generation(definition, false) && !supports_generation(definition, true))
++            return;
++
++        const auto& settings = context.model.config.context;
++        auto components = component_bindings(settings, definition);
++        const auto& fields = components.fields;
++        const bool load_control_net = settings.control_net_path && *settings.control_net_path &&
++                                      definition.version != VERSION_FLUX_CONTROLS && definition.version != VERSION_FLEX_2;
++        if (load_control_net)
++            components.values["control_path"] = settings.control_net_path;
++        GenerationProgram program;
++        program.source = "# version: 0.0.0\n\nvar {\n" + variables(components.values) + "}\n\nfn main() {\n";
++        program.source += "    base_model = " + fields.at("model_loader") + "(model_path" + fields.at("model_options") + ")\n";
++        program.source += "    base_text = load_text_encoder(text_path" + fields.at("text_options") + ")\n";
++        program.source += "    vae = " + fields.at("vae_loader") + "(vae_path" + fields.at("vae_options") + ")\n";
++        if (load_control_net)
++            program.source += "    control_model = controlnet::load(control_path" +
++                              arguments(loader_options(settings, SDBackendModule::CONTROL_NET, definition)) + ")\n";
++        program.source += "}\n";
++        request.execute_program(program);
++        control_net = load_control_net;
+     }
+
+     static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
+@@ -362,3 +391,19 @@
+     }
+
+ }
++
++void sd_dart_ctx_settings_impl(const sd_ctx_t* ctx, bool* max_vram, bool* auto_fit,
++                               bool* params_backend, bool* backend) {
++    const auto& settings = ctx->engine->model.config.context;
++    *max_vram = settings.max_vram && *settings.max_vram;
++    *auto_fit = settings.auto_fit;
++    *params_backend = settings.params_backend && *settings.params_backend;
++    *backend = settings.backend && *settings.backend;
++}
++
++sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* ctx, bool* control_net_out) {
++    return sd::api::call([&] {
++        sd::api::prepare_components(*ctx->engine, *control_net_out);
++        return SD_STATUS_OK;
++    }, SD_STATUS_LOAD_FAILED);
++}

@@ -21,7 +21,7 @@
 //                  order, and reports may be missing only when more were
 //                  recorded than the library keeps; with `lossless`, never
 //   design raw     control: a NativeCallable.listener installed with
-//                  sd_set_progress_callback()
+//                  control_raw_set_progress_callback()
 //   design locked  control: the listener behind a forwarder that locks
 //                  around the call, cleared by a NativeFinalizer
 //
@@ -80,7 +80,7 @@ void consumeProgress(String libraryPath, String design, bool lossless) {
   final library = DynamicLibrary.open(libraryPath);
   if (design == 'poll') {
     library.lookupFunction<Void Function(), void Function()>(
-      'sd_dart_progress_enable',
+      'stress_enable_progress',
     )();
     final read = library
         .lookupFunction<
@@ -144,10 +144,9 @@ void consumeProgress(String libraryPath, String design, bool lossless) {
   });
   keptCallback = callback;
   if (design == 'raw') {
-    library.lookupFunction<SetNative, SetDart>('sd_set_progress_callback')(
-      callback.nativeFunction,
-      nullptr,
-    );
+    library.lookupFunction<SetNative, SetDart>(
+      'control_raw_set_progress_callback',
+    )(callback.nativeFunction, nullptr);
   } else {
     keptFinalizer = NativeFinalizer(
       library.lookup<NativeFinalizerFunction>(

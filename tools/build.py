@@ -43,6 +43,8 @@ COMMON_CMAKE_ARGS = [
     "-DCMAKE_BUILD_TYPE=Release",
     "-DSD_BUILD_SHARED_LIBS=ON",
     "-DSD_BUILD_EXAMPLES=OFF",
+    "-DSD_OPENSSL=OFF",
+    "-DSD_BUILD_BORINGSSL=OFF",
     "-DSD_WEBP=OFF",
     "-DSD_WEBM=OFF",
     "-DGGML_NATIVE=OFF",
@@ -307,12 +309,7 @@ def build(target: Target, jobs: int) -> Path:
         **vulkan_info,
         "accelerators": list(target.accelerators),
         "upstream": upstream_info(),
-        # upstream.patches is the retained patch inventory, including historical
-        # allocator controls. Record actual target application separately.
-        "patchApplication": {
-            "applied": applied_patches,
-            "appleAllocatorSource": (work_dir / "sd_native_apple_allocator_selection.txt").read_text().strip(),
-        },
+        "patchApplication": {"applied": applied_patches},
         "cmakeArgs": [a for a in cmake_args if not a.startswith("-DCMAKE_SHARED_LINKER_FLAGS")],
         "exportedSymbols": api_symbols(*HEADERS),
     }

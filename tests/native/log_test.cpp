@@ -600,7 +600,8 @@ int test_exit() {
 
 // The stand-ins for upstream and ggml.
 
-void sd_set_log_callback(sd_log_cb_t callback, void* data) {
+void sd_set_log_callback(sd_log_cb_t callback, void* data, bool output_thread) {
+    CHECK(!output_thread);
     CHECK(callback != nullptr && data == nullptr);
     upstream_registrations.fetch_add(1);
     upstream_callback.store(callback);

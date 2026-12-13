@@ -47,8 +47,8 @@ ELF_STATIC_DESTRUCTOR_IMPORT = "__cxa_atexit"
 # ggml's host buffers on iOS come from `posix_memalign`, and libmalloc keeps
 # their freed pages in the app's memory footprint for as long as it likes, so a
 # model that is unloaded still counts toward the jetsam limit
-# (leehack/llamadart#2004). `patches/ggml_apple_vm_allocate.patch` makes every
-# Apple build use `vm_allocate`, as macOS already did.
+# (leehack/llamadart#2004). The pinned ggml uses `vm_allocate` on every Apple
+# platform; an upstream change back would fail here.
 IOS_HOST_BUFFER_IMPORT = "_posix_memalign"
 # `std::ios_base::Init::Init()`. Before GCC 13 every source that includes
 # <iostream> holds an object of that class, whose destructor flushes the

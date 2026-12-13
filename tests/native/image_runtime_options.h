@@ -1,0 +1,59 @@
+#ifndef SD_TEST_IMAGE_RUNTIME_OPTIONS_H
+#define SD_TEST_IMAGE_RUNTIME_OPTIONS_H
+
+#include "sd_dart_wrapper.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+
+namespace image_test {
+
+using Options = std::unique_ptr<sd_opt_t, decltype(&sd_opt_free)>;
+using Result = std::unique_ptr<sd_result_t, decltype(&sd_result_free)>;
+
+inline void require(sd_status_t status) {
+    if (status != SD_STATUS_OK) {
+        std::fprintf(stderr, "option status %d: %s\n", status, sd_get_last_error());
+        std::exit(2);
+    }
+}
+
+inline Options context_options(const char* model, const char* backend, bool embedded_tae = false) {
+    Options options(sd_ctx_opt_create(), sd_opt_free);
+    require(sd_opt_set_string(options.get(), "model_path", model));
+    if (embedded_tae)
+        require(sd_opt_set_string(options.get(), "taesd_path", model));
+    if (std::strcmp(backend, "default") != 0)
+        require(sd_opt_set_string(options.get(), "backend", backend));
+    require(sd_opt_set_int(options.get(), "n_threads", 2));
+    return options;
+}
+
+inline Options image_options(int size, int steps) {
+    Options options(sd_img_gen_opt_create(), sd_opt_free);
+    require(sd_opt_set_string(options.get(), "prompt", "a lighthouse"));
+    require(sd_opt_set_int(options.get(), "width", size));
+    require(sd_opt_set_int(options.get(), "height", size));
+    require(sd_opt_set_int(options.get(), "seed", 7));
+    require(sd_opt_set_int(options.get(), "sample.steps", steps));
+    require(sd_opt_set_float(options.get(), "sample.guidance.txt_cfg", 1.0));
+    return options;
+}
+
+inline bool write_rgb(const sd_tensor_t* image, const char* path, int size) {
+    if (!image || sd_tensor_type(image) != SD_TENSOR_U8 || sd_tensor_rank(image) != 3 ||
+        sd_tensor_dim(image, 0) != 3 || sd_tensor_dim(image, 1) != size || sd_tensor_dim(image, 2) != size)
+        return false;
+    FILE* file = std::fopen(path, "wb");
+    if (!file)
+        return false;
+    const size_t bytes = static_cast<size_t>(size) * size * 3;
+    const bool written = std::fwrite(sd_tensor_data(image), 1, bytes, file) == bytes;
+    return std::fclose(file) == 0 && written;
+}
+
+}  // namespace image_test
+
+#endif  // SD_TEST_IMAGE_RUNTIME_OPTIONS_H

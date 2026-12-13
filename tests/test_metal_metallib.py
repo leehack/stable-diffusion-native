@@ -19,7 +19,6 @@ import metal_metallib as metal  # noqa: E402
 DEFAULT_LIBRARY = build.BIN_ROOT / "macos-arm64/lib/libstable-diffusion.dylib"
 LIBRARY = Path(os.environ.get("SD_METAL_TEST_LIBRARY", DEFAULT_LIBRARY)).resolve()
 DEVICE_SOURCE = Path("src/ggml-metal/ggml-metal-device.m")
-OLD_GGML = "a5915eb0e47adef21c3f25b889a008925ea838c2"
 
 
 def metallib(kernels: tuple[bytes, ...]) -> bytes:
@@ -112,21 +111,15 @@ class MetalMetallibUnitTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "defaultMetallibSha256"):
             metal.validate_artifact_bytes(thin({metal.DEFAULT_SECTION: changed}), record)
 
-    def test_runtime_patch_composes_with_allocator_backport(self) -> None:
-        ggml = build.UPSTREAM_DIR / "ggml"
-        for revision in ("HEAD", OLD_GGML):
-            with self.subTest(revision=revision), tempfile.TemporaryDirectory() as work:
-                git_path = Path("ggml") / DEVICE_SOURCE
-                source = Path(work) / git_path
-                source.parent.mkdir(parents=True)
-                source.write_bytes(subprocess.check_output(
-                    ["git", "-C", str(ggml), "show", f"{revision}:{DEVICE_SOURCE.as_posix()}"]))
-                patches = ["ggml_metal_embedded_metallib.patch"]
-                if revision == OLD_GGML:
-                    patches.insert(0, "ggml_metal_apple_vm_allocate.patch")
-                for name in patches:
-                    subprocess.run(["git", "apply", str(ROOT / "patches" / name)], cwd=work, check=True)
-                self.assertIn(b"newLibraryWithData:", source.read_bytes())
+    def test_runtime_patch_applies_to_the_pinned_source(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "ggml" / DEVICE_SOURCE
+            source.parent.mkdir(parents=True)
+            source.write_bytes(subprocess.check_output(
+                ["git", "-C", str(build.UPSTREAM_DIR / "ggml"), "show", f"HEAD:{DEVICE_SOURCE.as_posix()}"]))
+            subprocess.run(["git", "apply", str(ROOT / "patches/ggml_metal_embedded_metallib.patch")],
+                           cwd=work, check=True)
+            self.assertIn(b"newLibraryWithData:", source.read_bytes())
 
 
 class MetalMetallibArtifactTest(unittest.TestCase):

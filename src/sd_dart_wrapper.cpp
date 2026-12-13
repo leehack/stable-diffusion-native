@@ -1,6 +1,8 @@
 #include "sd_dart_wrapper.h"
+#include "sd_dart_internal.h"
 
 #include <atomic>
+#include <cstring>
 #include <thread>
 #include <type_traits>
 
@@ -16,8 +18,6 @@ constexpr uint64_t kKept = kSlots - 1;
 // How often one read starts over because the reporter overtook it.
 constexpr int kRestarts = 4;
 
-enum Registration : int { kUnregistered, kRegistering, kRegistered };
-
 struct Report {
     std::atomic<int32_t> step{0};
     std::atomic<int32_t> steps{0};
@@ -29,7 +29,7 @@ struct Recorder {
     std::atomic<uint64_t> sequence{0};
     Report reports[kSlots];
     std::atomic_flag writing = ATOMIC_FLAG_INIT;
-    std::atomic<int> registration{kUnregistered};
+    std::atomic<bool> enabled{false};
 };
 
 // Never destroyed: a thread can still report progress after exit() has run
@@ -38,16 +38,20 @@ static_assert(std::is_trivially_destructible<Recorder>::value, "Recorder must ou
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "reading must not take a lock");
 Recorder recorder;
 
-void record_progress(int step, int steps, float time, void*) {
+void record_progress(const sd_generation_progress_t* progress, void*) {
+    if (std::strcmp(progress->stage, "sampling") != 0 || !progress->stage_data) {
+        return;
+    }
+    const auto& sampling = *static_cast<const sd_sampling_progress_t*>(progress->stage_data);
     // Reporting threads exclude each other; readers never take this flag.
     while (recorder.writing.test_and_set()) {
         std::this_thread::yield();
     }
     const uint64_t next = recorder.sequence.load() + 1;
     Report& report      = recorder.reports[next % kSlots];
-    report.step.store(step);
-    report.steps.store(steps);
-    report.time.store(time);
+    report.step.store(static_cast<int32_t>(progress->completed));
+    report.steps.store(static_cast<int32_t>(progress->total));
+    report.time.store(sampling.step_seconds);
     recorder.sequence.store(next);
     recorder.writing.clear();
 }
@@ -55,17 +59,15 @@ void record_progress(int step, int steps, float time, void*) {
 }  // namespace
 
 void sd_dart_progress_enable(void) {
-    // Upstream keeps its callback in an unsynchronized global, so it is
-    // written once rather than on every call.
-    int expected = kUnregistered;
-    if (recorder.registration.compare_exchange_strong(expected, kRegistering)) {
-        sd_set_progress_callback(record_progress, nullptr);
-        recorder.registration.store(kRegistered);
-        return;
+    recorder.enabled.store(true);
+}
+
+sd_status_t sd_dart_progress_attach(sd_ctx_t* ctx) {
+    if (!recorder.enabled.load()) {
+        return SD_STATUS_OK;
     }
-    while (recorder.registration.load() != kRegistered) {
-        std::this_thread::yield();
-    }
+    const sd_progress_options_t options{};
+    return sd_ctx_set_progress_callback(ctx, record_progress, nullptr, &options);
 }
 
 size_t sd_dart_progress_read(uint64_t after,

@@ -1,0 +1,53 @@
+diff --git a/src/dgl/run_plan.cpp b/src/dgl/run_plan.cpp
+--- a/src/dgl/run_plan.cpp
++++ b/src/dgl/run_plan.cpp
+@@ -330,7 +330,31 @@
+                 chosen = moves.begin();
+             tried.insert(chosen->first);
+             move_model(chosen->first, device_names_.at(chosen->second));
++        }
++#if defined(__APPLE__)
++        // Metal reports more free memory than iOS lets the process use, so a plan that does not
++        // fit is killed before any allocation fails. Read such weights from the model file per
++        // use, lowest priority first, as the master-1104 planner placed them.
++        for (auto it = order.rbegin(); it != order.rend() && !fits(); ++it) {
++            auto& entry = models_[*it];
++            if (!entry.automatic || disk(entry) || entry.memory.compute_backends.size() != 1 || !budgets_.count(device_of(entry)))
++                continue;
++            for (const auto& call : graph_.resources) {
++                const auto origin   = origins_.find(call.expression);
++                const auto prepared = prepared_.find(call.expression);
++                if (origin == origins_.end() || origin->second != *it || prepared == prepared_.end())
++                    continue;
++                auto& model = model_from_value(prepared->second);
++                if (model.place_params("disk", entry.memory.params_backend, true)) {
++                    entry.memory = model.model_weights->memory();
++                    LOG_INFO("auto-fit: %s weights stay on disk (%.2f MiB)", entry.name.c_str(), entry.memory.params_bytes / double(MiB));
++                } else {
++                    LOG_WARN("auto-fit cannot keep %s weights on disk", entry.name.c_str());
++                }
++                break;
++            }
+         }
++#endif
+     }
+
+     void RunPlan::update_priorities() {
+@@ -354,6 +378,17 @@
+                 phase  = next;
+             }
+         }
++#if defined(__APPLE__)
++        // Read-ahead takes half of the memory that is free system-wide and holds it in host memory
++        // next to the Metal copy it fills. A plan that had to keep weights on disk has no room for
++        // both under the iOS process limit.
++        if (std::any_of(models_.begin(), models_.end(), [](const ModelEntry& entry) {
++                return entry.automatic && entry.memory.mode == ModelManager::ResidencyMode::Disk;
++            })) {
++            target = 0;
++            phase  = SIZE_MAX;
++        }
++#endif
+         const bool decode = target && graph_.phases[phase].name == "vae_decode";
+         state_.context.models->residency().set_model_prefetch(current_, target, phase, decode);
+         if (enabled_)

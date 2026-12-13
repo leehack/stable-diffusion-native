@@ -1,0 +1,46 @@
+diff --git a/src/dgl/models/model_runtime.cpp b/src/dgl/models/model_runtime.cpp
+--- a/src/dgl/models/model_runtime.cpp
++++ b/src/dgl/models/model_runtime.cpp
+@@ -417,6 +417,9 @@
+         if (mode == LORA_APPLY_MERGE) {
+             const auto& tensors = loader.get_tensor_storage_map();
+             merge_lora_weights_ = !row_split &&
++#ifndef SD_USE_UPSTREAM_GGML
++                                  sd_dart_lora_merge_writes_back(loader, backend_manager, module) &&
++#endif
+                                   std::none_of(tensors.begin(), tensors.end(), [](const auto& entry) {
+                                       return entry.second.w4_convrot_kind != 0;
+                                   });
+diff --git a/src/dgl/models/lora.h b/src/dgl/models/lora.h
+--- a/src/dgl/models/lora.h
++++ b/src/dgl/models/lora.h
+@@ -31,6 +31,10 @@
+
+     lora_apply_mode_t resolve_lora_mode(lora_apply_mode_t mode, const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module, bool row_split = false);
+
++#ifndef SD_USE_UPSTREAM_GGML
++    bool sd_dart_lora_merge_writes_back(const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module);
++#endif
++
+     class LoraExecution {
+         std::vector<std::shared_ptr<LoraModel>> models_;
+         std::shared_ptr<WeightAdapter> adapter_;
+diff --git a/src/dgl/models/lora.cpp b/src/dgl/models/lora.cpp
+--- a/src/dgl/models/lora.cpp
++++ b/src/dgl/models/lora.cpp
+@@ -23,5 +23,15 @@
+         const bool supported = ggml_backend_supports_op(backend, ggml_cpy(ctx, sum, weight));
+         ggml_free(ctx);
+         return supported;
++    }
++
++    bool sd_dart_lora_merge_writes_back(const ModelLoader& loader, SDBackendManager& backends, SDBackendModule module) {
++        const auto& tensors = loader.get_tensor_storage_map();
++        const bool e4m3_writeback = supports_writeback(backends.runtime_backend(module), GGML_TYPE_F8_E4M3);
++        return std::none_of(tensors.begin(), tensors.end(), [&](const auto& entry) {
++            const auto& tensor = entry.second;
++            const ggml_type type = tensor.expected_type < GGML_TYPE_COUNT ? tensor.expected_type : tensor.type;
++            return type == GGML_TYPE_F8_E5M2 || (type == GGML_TYPE_F8_E4M3 && !e4m3_writeback);
++        });
+     }
+ #endif

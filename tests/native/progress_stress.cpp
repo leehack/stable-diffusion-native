@@ -2,9 +2,11 @@
 // src/sd_dart_wrapper.cpp: a stand-in for upstream's progress reporting, and
 // the two designs the wrapper replaces, kept as controls.
 
-#include "stable-diffusion.h"
+#include "sd_dart_internal.h"
+#include "sd_dart_wrapper.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 
@@ -12,13 +14,15 @@
 
 namespace {
 
-// As in upstream's util.cpp: an unsynchronized global, read on every report.
-sd_progress_cb_t upstream_callback = nullptr;
-void* upstream_data                = nullptr;
+using ControlProgress = void (*)(int, int, float, void*);
+sd_generation_progress_cb_t upstream_callback = nullptr;
+void* upstream_data = nullptr;
+ControlProgress raw_callback = nullptr;
+void* raw_data = nullptr;
 
 struct LockedRoute {
     std::recursive_mutex mutex;
-    sd_progress_cb_t callback = nullptr;
+    ControlProgress callback = nullptr;
     void* data                = nullptr;
 };
 
@@ -27,10 +31,15 @@ LockedRoute& locked_route() {
     return *route;
 }
 
-void report(int step, int steps, float time) {
-    if (upstream_callback != nullptr) {
-        upstream_callback(step, steps, time, upstream_data);
+void report(int step, int steps, float time, const char* stage = "sampling") {
+    if (upstream_callback) {
+        sd_sampling_progress_t sampling{};
+        sampling.step_seconds = time;
+        const sd_generation_progress_t progress{stage, nullptr, nullptr, step, steps, &sampling};
+        upstream_callback(&progress, upstream_data);
     }
+    if (raw_callback)
+        raw_callback(step, steps, time, raw_data);
 }
 
 void sleep_microseconds(int microseconds) {
@@ -49,20 +58,33 @@ void forward_locked(int step, int steps, float time, void*) {
 
 }  // namespace
 
-STRESS_API void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
-    upstream_callback = cb;
-    upstream_data     = data;
+sd_status_t sd_ctx_set_progress_callback(sd_ctx_t*, sd_generation_progress_cb_t callback, void* data,
+                                         const sd_progress_options_t*) {
+    upstream_callback = callback;
+    upstream_data = data;
+    return SD_STATUS_OK;
+}
+
+STRESS_API void stress_enable_progress(void) {
+    sd_dart_progress_enable();
+    if (sd_dart_progress_attach(nullptr) != SD_STATUS_OK)
+        std::abort();
+}
+
+STRESS_API void control_raw_set_progress_callback(ControlProgress callback, void* data) {
+    raw_callback = callback;
+    raw_data = data;
 }
 
 // Control: a forwarder that holds a lock while it calls the callback, so that
 // a one-argument clear can wait for a call in flight. Used with a Dart
 // callback and the clear as a NativeFinalizer, it can deadlock VM shutdown.
-STRESS_API void control_locked_set_progress_callback(sd_progress_cb_t callback, void* data) {
+STRESS_API void control_locked_set_progress_callback(ControlProgress callback, void* data) {
     LockedRoute& route = locked_route();
     std::lock_guard<std::recursive_mutex> lock(route.mutex);
     route.callback = callback;
     route.data     = data;
-    sd_set_progress_callback(forward_locked, nullptr);
+    control_raw_set_progress_callback(forward_locked, nullptr);
 }
 
 STRESS_API void control_locked_clear_progress_callback(void* callback) {
@@ -74,7 +96,7 @@ STRESS_API void control_locked_clear_progress_callback(void* callback) {
     }
 }
 
-// Plays new_sd_ctx() or generate_image(): blocks for `milliseconds`, reporting
+// Simulates a native generation that blocks for `milliseconds`, reporting
 // progress as upstream does with `gap_microseconds` between reports. Report n
 // is (n, n + 1, n % 1024), so a reader can tell a whole report from a mix.
 STRESS_API long stress_report_progress(int milliseconds, int gap_microseconds) {
@@ -104,12 +126,12 @@ STRESS_API void stress_generate_images(int images, int steps, int step_microseco
         }
     }
     for (int image = 0; tiles > 0 && image < images; image++) {
-        report(0, tiles, 0.0f);
+        report(0, tiles, 0.0f, "decoding");
         for (int tile = 1; tile <= tiles; tile++) {
             sleep_microseconds(tile_microseconds);
-            report(tile, tiles, tile_microseconds / 1e6f);
+            report(tile, tiles, tile_microseconds / 1e6f, "decoding");
         }
-        report(tiles, tiles, tile_microseconds / 1e6f);
+        report(tiles, tiles, tile_microseconds / 1e6f, "decoding");
     }
     sleep_microseconds(step_microseconds);
 }

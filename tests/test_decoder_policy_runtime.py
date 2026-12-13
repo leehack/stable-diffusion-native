@@ -43,7 +43,8 @@ class DecoderPolicyRuntimeTest(unittest.TestCase):
             ], check=True)
             for backend in os.environ.get("SD_DECODER_POLICY_BACKENDS", "cpu").split(","):
                 for mode in ("unchanged", "refresh-tiny", "refuse-reload", "unrestricted-reload",
-                             "refuse-full-load", "refuse-external-load"):
+                             "refuse-full-load", "refuse-external-tae", "refuse-external-vae",
+                             "refuse-option-swap", "refuse-checked-option-swap"):
                     with self.subTest(backend=backend, mode=mode):
                         live = directory / "live.gguf"
                         replacement = directory / "replacement.gguf"

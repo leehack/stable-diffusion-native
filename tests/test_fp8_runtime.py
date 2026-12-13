@@ -9,12 +9,9 @@ the images differ only by matrix precision. Nothing is downloaded.
 On Metal `patches/fp8_metal_f16_load.patch` loads FP8 weights as F16; without
 it an FP8 generation aborts the process (#29). The LoRA tests apply small
 linear and convolution adapters in every apply mode to each weight type.
-Without the patches an FP8 LoRA tensor crashes the CPU in every mode, and the
-immediately mode, which auto selects for these weights, crashes the CPU for
-FP8 weights and aborts Metal, whose F16 convolution weights it cannot add
-into (#31). GitHub's macOS runners list a paravirtual Metal device that can
-load a model for the auto-fit and LoRA fallback plan tests. Metal generation
-requires a physical Mac with `SD_REQUIRE_METAL_GENERATION=1`.
+The guarded runtime loads FP8 adapter weights as F16 and refuses explicit
+merges when a backend cannot write back to FP8. Metal generation requires a
+physical Mac with `SD_REQUIRE_METAL_GENERATION=1`.
 
     SD_FP8_TARGET=<target>          a built Linux target; macOS defaults to
                                     the host's
@@ -47,7 +44,6 @@ COMPILER = os.environ.get("CXX") or shutil.which("c++")
 MODEL_WRITER = REPO_ROOT / "tests" / "native" / "exit_teardown_runtime_test.cpp"
 PROBE = REPO_ROOT / "tests" / "native" / "fp8_runtime_test.cpp"
 GGML_METAL = REPO_ROOT / "third_party" / "stable-diffusion.cpp" / "ggml" / "src" / "ggml-metal"
-PINNED_MODELS = REPO_ROOT / "third_party" / "stable-diffusion.cpp" / "src" / "model"
 # Mean absolute difference per channel byte between two images of one device
 # that should match. An M4 Max measured at most 0.11 on the CPU and 0 on Metal.
 MAX_MEAN_DIFFERENCE = 0.5
@@ -63,18 +59,15 @@ OTHER_PATTERN = struct.pack("<61f", *(((i * 37) % 61 - 30.5) / 61 * 0.25 for i i
 # Upstream loads a convolution weight as F16 whatever the file holds.
 LINEAR_TARGET = "model.diffusion_model.final_layer.linear"
 CONV_TARGET = "model.diffusion_model.x_embedder.proj"
-# Applied immediately, these merge on the text encoder's and the TAESD's own
-# backend. Upstream applies no LoRA to the TAESD at runtime.
+# Conditioner and decoder targets used in admission tests.
 TE_TARGET = "text_encoders.t5xxl.transformer.encoder.block.0.layer.0.SelfAttention.q"
 TAE_TARGET = "tae.decoder.layers.11"
 LORAS = {"linear": (LINEAR_TARGET, "F16"), "linear-fp8": (LINEAR_TARGET, "F8_E4M3"),
+         "linear-fp8-e5m2": (LINEAR_TARGET, "F8_E5M2"),
          "conv": (CONV_TARGET, "F16"), "te": (TE_TARGET, "F16"), "tae": (TAE_TARGET, "F16")}
 LORA_RANK = 4
 LORA_DOWN_VALUES = [((i * 5) % 9 - 4) / 32 for i in range(9)]
 LORA_UP_VALUES = [((i * 7) % 11 - 5) / 8 for i in range(11)]
-# Auto-fit prints whole MiB, too coarse for the model's own weights. The model
-# ignores this extra DiT tensor, and auto-fit counts it: 16 MiB as F16.
-AUTO_FIT_PAD = ("model.diffusion_model.auto_fit_pad.weight", [8192, 1024])
 
 
 def encode(values: list[float], dtype: str, count: int) -> bytes:
@@ -159,16 +152,6 @@ def write_lora(path: Path, target: str, weight_shape: list[int], down_dtype: str
     write_safetensors(path, header, {
         down: encode(LORA_DOWN_VALUES, down_dtype, LORA_RANK * math.prod(in_shape)),
         up: encode(LORA_UP_VALUES, "F16", out_features * LORA_RANK)})
-
-
-def write_padded(source: Path, padded: Path) -> None:
-    header, data = read_safetensors(source)
-    blobs = {name: data[info["data_offsets"][0]:info["data_offsets"][1]] for name, info in header.items()}
-    name, shape = AUTO_FIT_PAD
-    dtype = next(info["dtype"] for info in header.values() if len(info["shape"]) == 2)
-    header[name] = {"dtype": dtype, "shape": shape}
-    blobs[name] = encode([0.0], dtype, shape[0] * shape[1])
-    write_safetensors(padded, header, blobs)
 
 
 def mean_difference(first: bytes, second: bytes) -> float:
@@ -313,59 +296,31 @@ class Fp8RuntimeTest(RuntimeTestCase):
                     self.assertGreaterEqual(len(set(image)), MIN_DISTINCT_BYTES)
                     self.assert_matches(control, image, f"{dtype} image on {device} differs from F32")
 
-    def padded_dit_sizes(self, device: str) -> dict[str, int]:
-        planned = {}
-        for dtype in ("F16", *FP8_TYPES):
-            padded = Path(self.directory.name) / f"padded-{dtype.lower()}.safetensors"
-            write_padded(self.models[dtype], padded)
-            result = subprocess.run([str(self.probe), "plan", str(padded), device],
-                                    capture_output=True, text=True, timeout=600)
-            self.assertEqual(0, result.returncode, f"{dtype} on {device}:\n{result.stdout}\n{result.stderr}")
-            match = re.search(r"DiT +params +(\d+) MiB", result.stdout)
-            self.assertIsNotNone(match, f"no auto-fit plan for {dtype}:\n{result.stdout[-4000:]}")
-            planned[dtype] = int(match.group(1))
-        self.assertGreaterEqual(planned["F16"], 16)
-        return planned
-
-    def test_auto_fit_plans_fp8_as_f16_on_metal(self) -> None:
-        metal = [device for device in self.gpus() if device.startswith("MTL")]
-        if not metal:
-            self.skipTest(f"no Metal device in {self.devices}")
-        planned = self.padded_dit_sizes(metal[0])
-        self.assertEqual({dtype: planned["F16"] for dtype in planned}, planned,
-                         "auto-fit plans FP8 weights below the F16 size Metal loads them at")
-
-    def test_auto_fit_keeps_non_lookup_fp8_at_one_byte_without_metal(self) -> None:
-        if any(device.startswith("MTL") for device in self.devices):
-            self.skipTest("Metal device present")
-        for device in self.devices:
-            with self.subTest(device=device):
-                planned = self.padded_dit_sizes(device)
-                for dtype in FP8_TYPES:
-                    with self.subTest(dtype=dtype):
-                        self.assertGreaterEqual(planned[dtype], 8, planned)
-                        self.assertLessEqual(planned[dtype], planned["F16"] // 2 + 1, planned)
-
-    def text_encoder_sizes(self, model: Path, device: str) -> tuple[int, float]:
+    def planned_size(self, model: Path, device: str, component: str) -> tuple[float, float]:
         result = subprocess.run([str(self.probe), "plan", str(model), device],
                                 capture_output=True, text=True, timeout=600)
-        self.assertEqual(0, result.returncode, f"{result.stdout}\n{result.stderr}")
-        plan = re.search(r"Conditioner +params +(\d+) MiB, [^\n]+ -> compute \S+, params (\S+)",
-                         result.stdout)
-        allocation = re.search(r"text_encoders ([\d.]+)MB\((RAM|VRAM)\)", result.stdout)
-        self.assertIsNotNone(plan, f"no auto-fit plan:\n{result.stdout}")
-        self.assertIsNotNone(allocation, f"no text encoder allocation:\n{result.stdout}")
-        if device.startswith("MTL"):
-            location = "VRAM"
-        elif device == "CPU":
-            location = "RAM"
-        else:
-            location = "RAM" if plan.group(2) == "cpu" else "VRAM"
-        self.assertEqual(location, allocation.group(2), result.stdout)
-        return int(plan.group(1)), float(allocation.group(1))
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        variable, name = {"diffusion": ("load_dit", "Diffusion"),
+                          "text": ("load_text_encoder", "Conditioner")}[component]
+        plan = re.search(rf"{variable}: ([\d.]+) MiB params, compute", result.stdout)
+        allocation = re.search(rf"{name} model weights: ([\d.]+) MiB", result.stdout)
+        self.assertIsNotNone(plan, f"missing plan row for {variable}:\n{result.stdout}")
+        self.assertIsNotNone(allocation, f"missing loaded weights for {variable}:\n{result.stdout}")
+        return float(plan.group(1)), float(allocation.group(1))
+
+    def test_auto_fit_counts_registered_diffusion_weights(self) -> None:
+        for device in self.devices:
+            reference, _ = self.planned_size(self.models["F16"], device, "diffusion")
+            for dtype in FP8_TYPES:
+                with self.subTest(device=device, dtype=dtype):
+                    planned, loaded = self.planned_size(self.models[dtype], device, "diffusion")
+                    self.assertAlmostEqual(planned, loaded, delta=0.01)
+                    if device.startswith("MTL"):
+                        self.assertAlmostEqual(reference, planned, delta=0.01)
+                    else:
+                        self.assertLess(planned, reference)
 
     def test_auto_fit_plans_the_loaded_text_encoder_size(self) -> None:
-        bytes_per_duplicate = 2 if any(device.startswith("MTL") for device in self.devices) else 1
         work = Path(self.directory.name)
         source = work / "wide.safetensors"
         # Auto-fit rounds to whole MiB. Widen T5 so the lookup table dominates.
@@ -376,12 +331,12 @@ class Fp8RuntimeTest(RuntimeTestCase):
         for device in self.devices:
             for dtype, model in models.items():
                 with self.subTest(device=device, dtype=dtype):
-                    planned, loaded = self.text_encoder_sizes(model, device)
+                    planned, loaded = self.planned_size(model, device, "text")
                     receipt = f"text encoder planned {planned} MiB, loaded {loaded} MiB"
-                    self.assertGreaterEqual(planned, loaded - 1, receipt)
-                    self.assertLessEqual(planned, loaded + 2, receipt)
+                    self.assertAlmostEqual(planned, loaded, delta=0.01, msg=receipt)
                     if dtype not in FP8_TYPES:
                         continue
+                    self.assertGreaterEqual(loaded, 4 * 256 * 32128 / 1024**2)
 
                     # Standalone T5 checkpoints also ship an unused copy of shared.weight.
                     prefix = "text_encoders.t5xxl.transformer."
@@ -394,14 +349,10 @@ class Fp8RuntimeTest(RuntimeTestCase):
                     blobs[duplicate] = blobs[shared]
                     with_duplicate = work / f"duplicate-{model.name}"
                     write_safetensors(with_duplicate, header, blobs)
-                    duplicate_plan, duplicate_loaded = self.text_encoder_sizes(with_duplicate, device)
-                    self.assertEqual(loaded, duplicate_loaded)
-                    duplicate_mib = (bytes_per_duplicate * math.prod(header[shared]["shape"]) + 64) / 1024**2
-                    self.assertIn(duplicate_plan - planned, (math.floor(duplicate_mib), math.ceil(duplicate_mib)),
-                                  f"unused T5 table increased the plan from {planned} to {duplicate_plan} MiB")
+                    duplicate_plan, duplicate_loaded = self.planned_size(with_duplicate, device, "text")
+                    self.assertEqual((planned, loaded), (duplicate_plan, duplicate_loaded))
 
 
-FALLBACK_WARNING = "do not support the immediately LoRA apply mode; using at_runtime instead"
 APPLIED = re.compile(r"\((\d+) / (\d+)\) LoRA tensors have been applied")
 
 
@@ -419,17 +370,24 @@ class LoraRuntimeTest(RuntimeTestCase):
         for weights in WEIGHT_TYPES:
             plain = self.generate(weights, device)[1]
             for lora in ("linear", "linear-fp8", "conv"):
-                what = f"{weights} weights, {lora} LoRA on {device}"
-                _, expected = self.generate_with_lora(f"{what} at_runtime", weights, device, lora, "at_runtime")
-                self.assertNotEqual(plain, expected, f"{what} does not change the image")
-                for mode in ("immediately", "auto"):
-                    with self.subTest(weights=weights, lora=lora, mode=mode):
-                        log, image = self.generate_with_lora(f"{what} {mode}", weights, device, lora, mode)
-                        self.assert_matches(expected, image, f"{what} {mode} is not the at_runtime image")
-                        # Metal cannot add into the F16 weights every model has.
-                        falls_back = mode == "immediately" and (weights in FP8_TYPES or device.startswith("MTL"))
-                        if device in ("CPU", "BLAS") or device.startswith("MTL"):
-                            self.assertEqual(falls_back, FALLBACK_WARNING in log, f"{what} {mode}:\n{log[-4000:]}")
+                with self.subTest(weights=weights, lora=lora):
+                    what = f"{weights} weights, {lora} LoRA on {device}"
+                    _, expected = self.generate_with_lora(what, weights, device, lora, "forward")
+                    self.assertNotEqual(plain, expected, f"{what} does not change the image")
+                    _, auto = self.generate_with_lora(what, weights, device, lora, "auto")
+                    if weights != "F8_E4M3":
+                        self.assert_matches(expected, auto, f"{what} auto")
+                    result, merged = self.generate(weights, device, lora, "merge")
+                    if weights == "F8_E5M2" or (
+                        weights == "F8_E4M3" and device.startswith(("MTL", "Vulkan", "BLAS"))
+                    ):
+                        self.assertEqual(4, result.returncode, result.stderr)
+                        self.assertIn("unsupported by this model's weight layout", result.stderr)
+                    else:
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertNotEqual(plain, merged)
+                        if weights not in FP8_TYPES:
+                            self.assert_matches(expected, merged, f"{what} merge")
 
     def test_lora_applies_on_the_cpu(self) -> None:
         self.check_device("CPU")
@@ -439,70 +397,26 @@ class LoraRuntimeTest(RuntimeTestCase):
             with self.subTest(device=device):
                 self.check_device(device)
 
-    def test_lora_fallback_probes_where_weights_load(self) -> None:
+    def test_e5m2_adapter_merges_on_cpu_with_f16_base_weights(self) -> None:
+        self.generate_control("CPU")
+        _, forward = self.generate_with_lora("E5M2 adapter forward", "F16", "CPU",
+                                             "linear-fp8-e5m2", "forward")
+        log, merged = self.generate_with_lora("E5M2 adapter merge", "F16", "CPU",
+                                              "linear-fp8-e5m2", "merge")
+        self.assertIn("LoRA apply mode: merge", log)
+        self.assert_matches(forward, merged, "E5M2 adapter on CPU")
+
+    def test_merge_applies_on_metal_f16(self) -> None:
         metal = next((device for device in self.devices if device.startswith("MTL")), None)
         if metal is None:
-            self.skipTest(f"no Metal device in {self.devices}")
-        if sys.platform == "darwin":
-            self.assertIn("BLAS", self.devices)
-        metal_weights = f"F16 weights on {metal}"
-        cases = [
-            ("F32", metal, f"{metal_weights} (convolution weights always load as F16)"),
-            ("F16", f"{metal}&CPU", metal_weights),
-            ("F16", f"CPU,te={metal}", metal_weights),
-            ("F16", f"CPU,vae={metal}", metal_weights),
-            ("F16", "CPU", None),
-            ("F16", f"CPU&{metal}", None),
-            ("F16", "diffusion=CPU,te=CPU,vae=CPU", None),
-        ]
-        if "BLAS" in self.devices:
-            cases.extend([
-                ("F16", f"CPU,diffusion=BLAS&{metal}", metal_weights),
-                ("F16", f"CPU,te=BLAS&{metal}", metal_weights),
-                ("F16", "BLAS", None),
-                ("F16", f"CPU,vae=BLAS&{metal}", None),
-            ])
-        for dtype, backend, blocker in cases:
-            with self.subTest(dtype=dtype, backend=backend):
-                log = self.plan(dtype, backend, "immediately")
-                if blocker is None:
-                    self.assertNotIn(FALLBACK_WARNING, log)
-                else:
-                    self.assertIn(FALLBACK_WARNING, log)
-                    self.assertIn(blocker, log)
-
-    def test_lora_falls_back_for_a_layer_split_onto_metal(self) -> None:
-        metal = [device for device in self.gpus() if device.startswith("MTL")]
-        if not metal:
-            self.skipTest(f"no Metal device in {self.devices}")
-        self.generate_control(metal[0])
-        self.assertIn("BLAS", self.devices)
-        backend = f"CPU,diffusion=BLAS&{metal[0]}"
+            self.skipTest("no Metal device")
+        self.generate_control(metal)
         for lora in ("linear", "conv"):
             with self.subTest(lora=lora):
-                log, expected = self.generate_with_lora(f"{lora} LoRA at_runtime", "F16", backend, lora,
-                                                        "at_runtime", max_vram="BLAS=0.001")
-                self.assertIn(f"graph-cut layer split: {metal[0]} <- segments", log)
-                log, image = self.generate_with_lora(f"{lora} LoRA immediately", "F16", backend, lora,
-                                                     "immediately", max_vram="BLAS=0.001")
-                self.assertIn(FALLBACK_WARNING, log)
-                self.assert_matches(expected, image, f"{lora} LoRA differs from the at_runtime image")
-
-        log, _ = self.generate_with_lora("TAESD LoRA on a CPU-first list", "F16", f"CPU&{metal[0]}",
-                                         "tae", "immediately")
-        self.assertNotIn(FALLBACK_WARNING, log)
-
-    def test_lora_falls_back_for_a_module_on_metal(self) -> None:
-        metal = [device for device in self.gpus() if device.startswith("MTL")]
-        if not metal:
-            self.skipTest(f"no Metal device in {self.devices}")
-        self.generate_control(metal[0])
-        for module, lora in (("te", "te"), ("vae", "tae")):
-            with self.subTest(module=module):
-                backend = f"CPU,{module}={metal[0]}"
-                result, _ = self.generate("F16", backend, lora, "immediately")
-                self.assertEqual(0, result.returncode, f"{lora} LoRA on {backend}:\n{result.stderr[-4000:]}")
-                self.assertIn(FALLBACK_WARNING, result.stdout)
+                _, forward = self.generate_with_lora(lora, "F16", metal, lora, "forward")
+                log, merged = self.generate_with_lora(lora, "F16", metal, lora, "merge")
+                self.assertIn("LoRA apply mode: merge", log)
+                self.assert_matches(forward, merged, f"Metal F16 {lora} merge")
 
     def test_lora_merges_fp8_weights_a_type_rule_loads_as_f16(self) -> None:
         # Upstream converts only some weights; FP8 elsewhere would keep the fallback.
@@ -516,27 +430,15 @@ class LoraRuntimeTest(RuntimeTestCase):
         model = Path(self.directory.name) / "fp8-blocks.safetensors"
         write_safetensors(model, header, blobs)
         self.assertIn("F8_E4M3", {info["dtype"] for info in header.values()})
-        _, expected = self.generate_with_lora("at_runtime", "", "CPU", "linear", "at_runtime",
+        _, expected = self.generate_with_lora("forward", "", "CPU", "linear", "forward",
                                               rules="blocks=f16", model=model)
-        log, image = self.generate_with_lora("immediately", "", "CPU", "linear", "immediately",
+        log, image = self.generate_with_lora("merge", "", "CPU", "linear", "merge",
                                              rules="blocks=f16", model=model)
-        self.assertNotIn(FALLBACK_WARNING, log)
+        self.assertIn("LoRA apply mode: merge", log)
         self.assert_matches(expected, image, "the merged image is not the at_runtime image")
 
 
 class PinnedGgmlMetalTest(unittest.TestCase):
-    def test_pinned_split_placement_matches_the_lora_probe(self) -> None:
-        engine = PINNED_MODELS.parent / "pipeline" / "diffusion_engine.cpp"
-        if not engine.is_file():
-            if os.environ.get("CI"):
-                self.fail("third_party/stable-diffusion.cpp is not checked out")
-            self.skipTest("third_party/stable-diffusion.cpp is not checked out")
-        source = engine.read_text()
-        message = "placement changed; re-derive weight_backends() in patches/lora_immediate_fallback.patch"
-        self.assertIn("if (module == SDBackendModule::DIFFUSION || module == SDBackendModule::TE) {",
-                      source, message)
-        self.assertIn("layer split across a CPU device is not supported", source, message)
-
     # A source assertion is a review alarm, never runtime retirement proof.
     def test_pinned_ggml_metal_still_needs_the_patch(self) -> None:
         metal = GGML_METAL
@@ -550,37 +452,16 @@ class PinnedGgmlMetalTest(unittest.TestCase):
         kernels = "".join(path.read_text() for path in (metal / "kernels").glob("*.metal"))
         revision = subprocess.check_output(["git", "-C", str(metal), "rev-parse", "HEAD"],
                                            text=True).strip()
-        self.assertEqual("eeda9ec48fc84a3df0bb9dcc19ae9053075a2539", revision,
+        self.assertEqual("5db9ef67837ac4595b7d1470ef8070bf6c69b0f3", revision,
                          "unreviewed ggml revision; re-audit all FP8 contracts")
         self.assertIn("op->src[0]->type == GGML_TYPE_F8_E4M3", claim)
         self.assertNotIn("GGML_TYPE_F8_E5M2", claim,
                          "E5M2 support changed; renew its original-trigger controls")
-        # eeda9ec4 rejects E4M3 only. Keep E5M2, all-backend FP8 LoRA,
+        # The pinned Metal backend rejects only E4M3. Keep E5M2, all-backend FP8 LoRA,
         # effective-F16 fit and stride/value runtime controls above unchanged.
         self.assertNotRegex(kernels, r"(?i)kernel_mul_m[mv]\w*_fp?8",
                             "ggml-metal now has an FP8 matrix kernel; "
                             "re-evaluate patches/fp8_metal_f16_load.patch")
-
-    def test_fp8_fit_covers_pinned_lookup_tables(self) -> None:
-        clip = PINNED_MODELS / "te" / "clip.hpp"
-        if not clip.is_file():
-            if os.environ.get("CI"):
-                self.fail("third_party/stable-diffusion.cpp is not checked out")
-            self.skipTest("third_party/stable-diffusion.cpp is not checked out")
-        embedding = re.compile(r'blocks\["([^"]+)"\]\s*=[^;]*?(?:\bEmbedding\s*\(|make_shared<Embedding>)')
-        keys = {key + ".weight" for path in PINNED_MODELS.rglob("*")
-                if path.suffix in (".h", ".hpp", ".cpp")
-                for key in embedding.findall(path.read_text())}
-        self.assertTrue(keys, "no Embedding blocks found in the pin")
-        clip_keys = re.findall(r'params\["([^"]+)"\]\s*=\s*ggml_new_tensor_2d\(ctx,\s*token_wtype,',
-                               clip.read_text())
-        self.assertTrue(clip_keys, "no CLIPEmbeddings token table found in the pin")
-        expected = {"." + key for key in keys.union(clip_keys)}
-        patch = (REPO_ROOT / "patches" / "fp8_metal_f16_load.patch").read_text()
-        initializer = patch.partition("for (const char* suffix : {")[2].partition("})")[0]
-        suffixes = set(re.findall(r'"(\.[^"]+\.weight)"', initializer))
-        self.assertEqual(expected, suffixes)
-
 
 if __name__ == "__main__":
     unittest.main()

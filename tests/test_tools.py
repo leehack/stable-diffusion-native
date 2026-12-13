@@ -66,6 +66,9 @@ class ApiSymbolsTest(unittest.TestCase):
             api_symbols(WRAPPER_HEADER),
             [
                 "sd_dart_cancel_generation",
+                "sd_dart_ctx_create_intrinsic_tiny_v2",
+                "sd_dart_ctx_create_v2",
+                "sd_dart_ctx_has_control_net_v2",
                 "sd_dart_exit_call_begin",
                 "sd_dart_exit_call_end",
                 "sd_dart_exit_free",
@@ -74,8 +77,8 @@ class ApiSymbolsTest(unittest.TestCase):
                 "sd_dart_exit_track",
                 "sd_dart_exit_tracked_count",
                 "sd_dart_exit_untrack",
-                "sd_dart_generate_image",
-                "sd_dart_generate_image_required_loras_v1",
+                "sd_dart_generate_image_required_loras_v2",
+                "sd_dart_generate_image_v2",
                 "sd_dart_gpu_device_count",
                 "sd_dart_gpu_device_memory",
                 "sd_dart_graph_split_cuts",
@@ -86,8 +89,6 @@ class ApiSymbolsTest(unittest.TestCase):
                 "sd_dart_log_enable",
                 "sd_dart_log_read",
                 "sd_dart_log_set_level",
-                "sd_dart_new_sd_ctx",
-                "sd_dart_new_sd_ctx_intrinsic_tiny_v1",
                 "sd_dart_progress_enable",
                 "sd_dart_progress_read",
             ],
@@ -329,7 +330,6 @@ class BuildMetadataTest(unittest.TestCase):
             work = root / "build" / target.name
             work.mkdir(parents=True)
             (work / "sd_native_applied_patches.txt").write_text("")
-            (work / "sd_native_apple_allocator_selection.txt").write_text("upstream")
             library = work / target.library
             library.write_bytes(b"unchanged runtime bytes")
             with patch.multiple(build, BUILD_ROOT=root / "build", BIN_ROOT=root / "bin", HEADERS=[]), \

@@ -128,7 +128,9 @@ def sanitized_library(sanitizer: str, target: build.Target = TARGET) -> Path:
     """Builds the runtime as `tools/build.py` does, plus the sanitizer."""
     work_dir = build.BUILD_ROOT / f"{target.name}-{sanitizer}"
     work_dir.mkdir(parents=True, exist_ok=True)
-    flags = f"-fsanitize={sanitizer} -fno-omit-frame-pointer -g"
+    # Keep source locations in Linux ASan traces without GCC's full variable tracking.
+    debug_info = "-g1" if sys.platform == "linux" else "-g"
+    flags = f"-fsanitize={sanitizer} -fno-omit-frame-pointer {debug_info}"
     args = [f"{arg} {flags}" if arg.startswith("-DCMAKE_SHARED_LINKER_FLAGS=") else arg
             for arg in build.configure_args(target, work_dir)]
     args += [f"-DCMAKE_C_FLAGS={flags}", f"-DCMAKE_CXX_FLAGS={flags}"]
@@ -321,7 +323,7 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
         self.check_scenarios(REAL_MODEL, REAL_MODEL_SIZE)
 
     def test_untracked_context_shows_whether_metal_aborts(self) -> None:
-        """The control: a context from new_sd_ctx() is left alone, as before.
+        """The control: a context from sd_ctx_create() is left alone, as before.
 
         ggml-metal then aborts at exit where Metal residency sets are live. A
         clean exit is not a failure of this repository, but it means the
@@ -332,6 +334,8 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
         if result.returncode == 0:
             message = ("an untracked context exited cleanly: no Metal residency set was live, "
                        "so the Metal abort at exit was not exercised on this machine")
+            if os.environ.get("SD_REQUIRE_METAL_GENERATION"):
+                self.fail(message + "\n" + result.stdout + result.stderr)
             print(f"::warning title=exit teardown::{message}" if os.environ.get("GITHUB_ACTIONS")
                   else f"note: {message}", flush=True)
             return

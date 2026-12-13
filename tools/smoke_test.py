@@ -5,9 +5,8 @@
 which checks that a GPU backend initialized rather than silently falling back
 to the CPU.
 
-Also checks the `sd_dart_wrapper.h` progress recorder against real progress,
-which converting a few synthetic tensors reports without needing a model, and
-that the GPU device memory exports agree with the device list, that a
+Also checks that conversion leaves the context progress recorder empty,
+that the GPU device memory exports agree with the device list, and that a
 load which fails leaves its reason with the log recorder, and that
 conversion reads and writes files under a non-ASCII UTF-8 path.
 """
@@ -100,7 +99,6 @@ def run_progress_probe(library: str, mode: str, work_dir: str) -> None:
 
 def check_progress_recording(library: Path) -> list[str]:
     problems: list[str] = []
-    last_step = f"{PROGRESS_TENSORS}/{PROGRESS_TENSORS}"
     for mode in PROGRESS_MODES:
         with tempfile.TemporaryDirectory() as work_dir:
             child = subprocess.run(
@@ -111,17 +109,10 @@ def check_progress_recording(library: Path) -> list[str]:
                 problems.append(f"progress probe {mode} exited with {child.returncode}")
                 continue
             result = json.loads(result_path.read_text())
-        printed_bar = last_step.encode() in child.stdout
         if not result["converted"]:
             problems.append(f"progress probe {mode} could not convert its tensors")
-        # Without the recorder the runtime prints a bar, which shows that the
-        # probe would notice one, and records nothing.
-        if printed_bar != (mode == "upstream"):
-            problems.append(f"progress probe {mode} printed {child.stdout!r}")
+        # Conversion never runs on a generation context.
         expected = [[0]]
-        if mode == "recorded":
-            expected = [[PROGRESS_TENSORS], *([step, step, PROGRESS_TENSORS]
-                                              for step in range(1, PROGRESS_TENSORS + 1))]
         if result["before"] != [[0]] or result["after"] != expected:
             problems.append(f"progress probe {mode} read {result['before']} before "
                             f"and {result['after']} after, expected {expected}")
@@ -143,19 +134,26 @@ def run_log_probe(library: str, mode: str, work_dir: str) -> None:
     lib.sd_dart_log_dropped.restype = ctypes.c_uint64
     lib.sd_dart_last_error.restype = ctypes.c_size_t
     lib.sd_dart_last_error.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
-    lib.sd_dart_new_sd_ctx.restype = ctypes.c_void_p
-    lib.sd_dart_new_sd_ctx.argtypes = [ctypes.c_void_p]
-    lib.sd_ctx_params_init.argtypes = [ctypes.c_void_p]
+    lib.sd_ctx_opt_create.restype = ctypes.c_void_p
+    lib.sd_opt_free.argtypes = [ctypes.c_void_p]
+    lib.sd_opt_free.restype = None
+    lib.sd_opt_set_string.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.sd_opt_set_string.restype = ctypes.c_int
+    lib.sd_dart_ctx_create_v2.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    lib.sd_dart_ctx_create_v2.restype = ctypes.c_int
 
     if mode == "recorded":
         lib.sd_dart_log_enable()
         lib.sd_dart_log_enable()
-    # More than an sd_ctx_params_t takes, whose first member is `model_path`.
-    params = ctypes.create_string_buffer(1 << 16)
-    lib.sd_ctx_params_init(params)
-    model = ctypes.c_char_p(os.fsencode(Path(work_dir) / MISSING_MODEL))
-    ctypes.memmove(params, ctypes.byref(model), ctypes.sizeof(model))
-    context = lib.sd_dart_new_sd_ctx(params)
+    params = lib.sd_ctx_opt_create()
+    context = ctypes.c_void_p()
+    try:
+        model = os.fsencode(Path(work_dir) / MISSING_MODEL)
+        if lib.sd_opt_set_string(params, b"model_path", model) != 0:
+            raise ValueError("failed to set the test model path")
+        status = lib.sd_dart_ctx_create_v2(params, ctypes.byref(context))
+    finally:
+        lib.sd_opt_free(params)
 
     text = ctypes.create_string_buffer(LOG_TEXT_SIZE)
     error_length = lib.sd_dart_last_error(text, len(text))
@@ -167,7 +165,7 @@ def run_log_probe(library: str, mode: str, work_dir: str) -> None:
         messages.append([sequence, level.value, length.value, text.value.decode(errors="replace")])
         after = sequence
     (Path(work_dir) / "log.json").write_text(json.dumps({
-        "loaded": context is not None, "error": error, "errorLength": error_length,
+        "loaded": context.value is not None or status == 0, "error": error, "errorLength": error_length,
         "messages": messages, "dropped": lib.sd_dart_log_dropped()}))
 
 
@@ -186,11 +184,6 @@ def check_log_recording(library: Path) -> list[str]:
         error, messages = result["error"], result["messages"]
         if result["loaded"]:
             problems.append(f"log probe {mode} loaded a model that does not exist")
-        if mode == "upstream":
-            # Without the recorder nothing is kept.
-            if error or messages or result["dropped"]:
-                problems.append(f"log probe {mode} recorded {error!r} and {messages}")
-            continue
         errors = [text for _, level, _, text in messages if level == LOG_ERROR]
         if not errors or error != "\n".join(errors) or MISSING_MODEL not in error:
             problems.append(f"log probe {mode} reports {error!r} for a missing model file, "
