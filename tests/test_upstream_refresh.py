@@ -63,6 +63,7 @@ class UpstreamRefreshTest(unittest.TestCase):
     def test_historical_allocator_backports_preserve_original_negative_controls(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory)
+            patch_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(source.resolve().parent)}
             for name, patch in zip(FILES, ("ggml_apple_vm_allocate.patch", "ggml_metal_apple_vm_allocate.patch")):
                 old = subprocess.check_output(["git", "-C", str(GGML), "show", f"{OLD_GGML}:{name}"])
                 path = source / "ggml" / name
@@ -70,7 +71,7 @@ class UpstreamRefreshTest(unittest.TestCase):
                 path.write_bytes(old)
                 self.assertIn(b"TARGET_OS_OSX", old)
                 subprocess.run(["git", "apply", str(ROOT / "patches" / patch)], cwd=source,
-                               env={**os.environ, "GIT_CEILING_DIRECTORIES": directory}, check=True)
+                               env=patch_env, check=True)
                 patched = path.read_bytes()
                 self.assertNotEqual(old, patched)
                 if name.endswith("ggml.c"):
@@ -84,7 +85,7 @@ class UpstreamRefreshTest(unittest.TestCase):
                 # A per-carry omission really restores the old source. This is
                 # a source negative control, not a substitute for original iOS.
                 subprocess.run(["git", "apply", "-R", str(ROOT / "patches" / patch)], cwd=source,
-                               env={**os.environ, "GIT_CEILING_DIRECTORIES": directory}, check=True)
+                               env=patch_env, check=True)
                 self.assertEqual(old, path.read_bytes())
 
     @unittest.skipUnless(shutil.which("c++"), "requires C++ compiler")
@@ -96,7 +97,8 @@ class UpstreamRefreshTest(unittest.TestCase):
             shutil.copyfile(UPSTREAM / "src/api/api.cpp", api)
             subprocess.run(["git", "apply", "--include=src/api/api.cpp",
                             str(ROOT / "patches/intrinsic_tiny_decoder_policy.patch")],
-                           cwd=work, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(work)}, check=True)
+                           cwd=work, env={**os.environ, "GIT_CEILING_DIRECTORIES": str(work.resolve().parent)},
+                           check=True)
             patched = api.read_text()
             start = patched.index("void sd_dart_set_intrinsic_tiny_required(")
             end = patched.index("sd_dgl_ctx_t* sd_ctx_get_dgl_ctx(", start)
