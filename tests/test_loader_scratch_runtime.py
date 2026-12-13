@@ -159,9 +159,12 @@ class LoaderScratchRuntimeTest(unittest.TestCase):
             with self.subTest(device=device, model=name):
                 output = Path(self.directory.name) / "image.rgb"
                 output.unlink(missing_ok=True)
+                env = {**os.environ, "DYLD_INSERT_LIBRARIES": str(self.observer)}
+                force_reuse = device == "CPU" and name == "BF16 convolutions"
+                if force_reuse:
+                    env["SD_TEST_VM_FORCE_ADDRESS_REUSE"] = "1"
                 result = subprocess.run([str(self.probe), "run", str(model), device, str(output)],
-                                        capture_output=True, text=True, timeout=600,
-                                        env={**os.environ, "DYLD_INSERT_LIBRARIES": str(self.observer)})
+                                        capture_output=True, text=True, timeout=600, env=env)
                 if result.returncode != 0 and device.startswith("MTL") and \
                         not os.environ.get("SD_REQUIRE_METAL_GENERATION"):
                     self.skipTest(f"{device} cannot generate:\n{result.stderr[-2000:]}")
@@ -181,8 +184,10 @@ class LoaderScratchRuntimeTest(unittest.TestCase):
                 allocated, released, unmapped, live = map(int, observations[0])
                 self.assertGreater(allocated, 0, "no actual worker scratch allocation observed")
                 self.assertEqual(allocated, released, "scratch VM allocations were not freed")
-                self.assertEqual(released, unmapped, "released scratch mapping remained readable")
+                self.assertEqual(released, unmapped, "original scratch mapping still covers released address space")
                 self.assertEqual(0, live, "scratch VM allocations remain live")
+                if force_reuse:
+                    self.assertIn("VM_SCRATCH_ADDRESS_REUSED", result.stdout)
 
     def test_cpu_load_takes_no_tensor_scratch_from_the_heap(self) -> None:
         self.check_device("CPU")
