@@ -5,17 +5,42 @@ PR [#74](https://github.com/leehack/stable-diffusion-native/pull/74).
 Qualification of the proposed **v0.5.0** artifacts, run 2026-12-13. Nothing is
 tagged or published.
 
-**Device re-verification pending:** on iPhone SE 3, the initial candidate
-was killed and the disk-only repair exceeded 1.75 GB during the second
-generation. The updated carry suppresses model read-ahead when automatic
-placement falls back to disk. See [iPhone SE 3](#iphone-se-3-memory-regression).
+**iPhone SE 3:** the initial candidate was killed for memory and the disk-only
+repair exceeded 1.75 GB from the second generation. With the Apple-only carry
+also suppressing model read-ahead, every generation stays under 1.67 GB. See
+[iPhone SE 3](#iphone-se-3-memory-regression).
+
+## Final prepared candidate
+
+| Item | Value |
+| --- | --- |
+| Owner source | `67914a3170915b2547c5588190a759d2c344dc17` |
+| Prepare run (`publish=false`) | [49120608361](https://github.com/leehack/stable-diffusion-native/actions/runs/49120608361) |
+| `manifest.json` SHA-256 | `4aba8994301dd3eb994df3b3f76036bd37907d6379d3004df5a26435f140f580` |
+
+| Runtime archive | SHA-256 |
+| --- | --- |
+| `linux-x64` | `5bc5ec0f2bd37a13226965191d6b36a333bba94f1184fb42b4a4d7e642de8c21` |
+| `linux-x64-vulkan` | `9c66dc7f88c38e5e13da9a5410aa76831952d6c880d9be7bb3c8a647f0b5620b` |
+| `windows-x64` | `1820c57b61d042c5312034fc1f965482bd035129b8b7d70492d8488b9642a9dc` |
+| `windows-x64-vulkan` | `4a6552dd1a656705919fb8d1d0b7b07b176868ac7f4e6bc53dab16e4a5f7c6e5` |
+| `android-arm64` | `c5d31b7e2ca8072f2c744caa6de36fed15aa8afaff5e07e73ae145b4635edef5` |
+| `ios-arm64` | `0c099cfc7d6ecf5d92f29dfc82229cd27d1321e9fe9533a0d6a03682588c699f` |
+
+- **iOS:** the Device Run rows below ran on these bytes.
+- **Linux L4:** SD-Turbo and SDXS are byte-identical to `v0.4.0-5` in all ten
+  CPU and `Vulkan0` combinations.
+- **Android:** the library is byte-identical to the one in run
+  [49102602244](https://github.com/leehack/stable-diffusion-native/actions/runs/49102602244),
+  which passed SDXS and SD-Turbo parity with `v0.4.0-5` on `caiman-35`.
+- **Windows:** not rerun. Both Apple hunks are inside `__APPLE__`, so the
+  source qualified in the Windows section below applies, although the rebuilt
+  libraries are not the bytes that ran there.
 
 ## Initial prepared candidate
 
-The artifact hashes and hardware results in this record refer to the initial
-prepare run unless specified. The read-ahead fix needs a fresh prepare run at
-the reviewed owner source. Record its source SHA, run ID, and manifest and
-archive hashes with the device receipts.
+The hashes here and the results outside the iPhone SE 3 section and the final
+candidate section refer to the initial prepare run.
 
 | Item | Value |
 | --- | --- |
@@ -165,17 +190,43 @@ The real SD-Turbo explicit-disk control still queued 94.47 MiB after the
 fix. Under the constrained automatic plan it queued no model read-ahead,
 and the output matched explicit disk.
 
-| Re-verification on newly prepared artifacts | Acceptance |
-| --- | --- |
-| `iphonese3-26-3`, `steps-se3-turbo-log.txt`, `gens=3` | Two default sessions with `log=1` and a third with `verbose=1`. Require `9ee0c03380cfc134` for every image, `ALL_STEPS_DONE`, three disk lines at create, peak at most 1.75 GB after every generation, 503 first-use diffusion tensors read from file in the first generation and 487 in each later generation, no model read-ahead in the verbose session, and no `JetsamEvent` naming `LaneS3`. Keep the +30 s disposal sample. |
-| `iphonese3-26-3`, `steps-se3.txt` | Rebuild the probe with the new artifacts. Match the initial FP8 and SDXS Metal results. Record whether SDXS selects disk. |
-| `iphone16pro-18-3` and `iphone17pro-26-5`, `steps-footprint.txt` with `log=1` | Rebuild the probe with the new artifacts. Require zero fallback lines, images `8dc48ae66fa36c78` and `41d2817ad5f88a2a`, and footprints inside the ranges in this record. |
-| Linux L4, `linux-x64` and `linux-x64-vulkan` | Run the Linux parity probe on both new archives and compare SD-Turbo and SDXS with released references. |
-| Android, `caiman-35` | Carry forward parity if the library matches run 49102602244 byte for byte. Repeat parity if it differs. |
-| Windows | The coordinator decides whether to repeat parity or carry forward the WP3 result based on the Apple-only source scope. |
+On the final candidate:
 
-The disk-only artifacts also report `sd_version() == "unknown"`. Track that
-version metadata separately from memory qualification before release.
+| iPhone SE 3, `gens=3` | Generation 1 | Generation 2 | Generation 3 |
+| --- | ---: | ---: | ---: |
+| First default session | 1.646 GB | 1.663 GB | 1.665 GB |
+| Second default session | 1.646 GB | 1.661 GB | 1.664 GB |
+| Verbose session | 1.664 GB | 1.665 GB | 1.665 GB |
+
+Values are the process's peak so far. Every image is `9ee0c03380cfc134`, create
+logs three disk-placement lines, the diffusion model is read wholly from the
+file at first use (503 tensors in the first generation, 487 later), the verbose
+session queues no model read-ahead, and no `JetsamEvent` names `LaneS3`.
+Footprint 30 s after disposal is 43 MB. Free memory was mostly under 1 GiB,
+where read-ahead has no budget, so these sessions bound the footprint and the
+host test shows the suppression.
+
+- **SE 3 FP8 and SDXS:** all 26 output images are byte-identical to the initial
+  candidate's. SDXS now places its three components on disk, with the same
+  image (`0b7a7ce1cf833780`).
+- **iPhone 16 Pro and 17 Pro:** no disk-placement lines, images
+  `8dc48ae66fa36c78` and `41d2817ad5f88a2a`, CPU image unchanged. After-dispose
+  footprints, one session each, in MB:
+
+| Device | Metal | CPU |
+| --- | ---: | ---: |
+| iPhone 16 Pro, iOS 18.3 | 61–90 | 175–176 |
+| iPhone 17 Pro, iOS 26.5 | 42–100 | 40–162 |
+
+  These are the ranges for the final candidate. Its Metal maxima are 1 and
+  10 MB above the initial candidate's in the allocator table below. The 100 MB
+  sample (99.8 MB) is transient: it is taken right after disposing the second of
+  four loads and reads 42 MB (41.5 MB) 30 s later. The third and fourth loads
+  do not exceed 81 MB, so nothing accumulates.
+
+The artifacts report `sd_version() == "unknown"`: CI's shallow submodule clone
+fetches the upstream tag only while the pin is upstream's head. Published
+`v0.4.0-5` reports the same.
 
 ## Android, Device Run
 
@@ -194,7 +245,7 @@ backports reversed, so iOS host buffers come from `posix_memalign`.
 Physical footprint in MB after disposing a context, range over four loads and
 the +0, +1, +5 and +30 s samples:
 
-| Device, backend | `v0.4.0-5` | Candidate | Reversed |
+| Device, backend | `v0.4.0-5` | Initial candidate | Reversed |
 | --- | ---: | ---: | ---: |
 | iPhone 16 Pro, iOS 18.3, Metal | 45–71 | 61–89 | 39–226 |
 | iPhone 16 Pro, iOS 18.3, CPU | 157–159 | 175–176 | 317–318 |
@@ -246,5 +297,6 @@ Run locally on an M4 Max during implementation. Each was caught unless noted.
 
 Logs, images' hashes, device and cloud receipts, harness sources and cost are
 kept outside the repository in
-`/opt/UnitySrc/personal/llama/llamadart-evidence/sdn-20/wp3/`; the local Mac
-proofs are one directory above.
+`/opt/UnitySrc/personal/llama/llamadart-evidence/sdn-20/wp3/`, with the SE 3
+repair and final-candidate receipts in `wp4-r3/` and `wp4-r4/` beside it; the
+local Mac proofs are one directory above.
