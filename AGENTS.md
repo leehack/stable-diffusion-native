@@ -69,6 +69,8 @@ python3 tools/validate_artifacts.py <target>
   Metal abort, with `SD_REQUIRE_METAL_GENERATION=1`: GitHub's runners reach
   neither the abort nor a generation on Metal. Run it on Linux as well, with
   `SD_EXIT_TEARDOWN_TARGET` set to a built Linux target, both ways.
+- After each upstream bump retaining the Apple auto-fit disk fallback, run the
+  [physical Metal checks and mutation controls](docs/apple_auto_fit_qualification.md).
 - Every shipped library must pass `validate_artifacts.py`: it exports exactly
   the `SD_API` symbols in `stable-diffusion.h` and `src/sd_dart_wrapper.h`, and
   links only allowlisted system libraries. Never export an upstream-internal
