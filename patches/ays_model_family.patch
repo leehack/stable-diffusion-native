@@ -1,0 +1,26 @@
+diff --git a/src/dgl/bindings/components.cpp b/src/dgl/bindings/components.cpp
+--- a/src/dgl/bindings/components.cpp
++++ b/src/dgl/bindings/components.cpp
+@@ -12,6 +12,7 @@
+ #include "dgl/bindings/values.h"
+ #include "dgl/bindings/video.h"
+ #include "dgl/context.h"
++#include "dgl/diagnostic.h"
+ #include "dgl/models/dit.h"
+ #include "dgl/models/photomaker.h"
+ #include "dgl/models/photomaker_prompt.h"
+@@ -243,8 +244,13 @@
+         if (scheduler == SCHEDULER_COUNT) {
+             throw std::runtime_error("unknown scheduler '" + name + "'");
+         }
++        const auto version = engine.version();
++        if (scheduler == AYS_SCHEDULER && !sd_version_is_sd1(version) &&
++            !sd_version_is_sdxl(version) && version != VERSION_SVD) {
++            throw Error(SD_STATUS_UNSUPPORTED, std::string("scheduler 'ays' does not support ") + sd_version_name(version));
++        }
+         const auto extra = get_string(args, "extra_args");
+         auto schedule    = leaf.resolved_parameterization().schedule(float(get_number(args, "flow_shift")));
+-        auto sigmas      = schedule->get_sigmas(int(get_int(args, "steps")), seq_len, scheduler, engine.version(), extra.c_str());
++        auto sigmas      = schedule->get_sigmas(int(get_int(args, "steps")), seq_len, scheduler, version, extra.c_str());
+         return tensor_value(sd::Tensor<float>::from_vector(std::move(sigmas)));
+     }
