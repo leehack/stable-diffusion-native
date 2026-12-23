@@ -238,7 +238,7 @@ void test_stale_callback() {
     assert(meta.sequence == 1 && meta.dropped == 0);
 }
 
-void test_slot_retention() {
+std::array<uint64_t, 4> fill_slots() {
     std::array<uint64_t, 4> requests;
     for (auto& request : requests) {
         sd_ctx_t ctx;
@@ -247,6 +247,11 @@ void test_slot_retention() {
         assert(run(ctx, opt) == SD_STATUS_OK);
         request = opt.request_id;
     }
+    return requests;
+}
+
+void test_slot_retention() {
+    const auto requests = fill_slots();
     sd_dart_preview_t meta{};
     for (auto request : requests) read_frame(request, meta, 9);
     sd_ctx_t next;
@@ -279,6 +284,26 @@ thread_local uint64_t inspect_reuse = 0;
 thread_local void (*before_read)(uint64_t, std::atomic_flag&) = nullptr;
 thread_local uint64_t replacement_id = 0;
 
+void test_claim_while_reading() {
+    const auto requests = fill_slots();
+    before_read = [](uint64_t, std::atomic_flag& flag) {
+        before_read = nullptr;
+        assert(!flag.test_and_set());
+        sd_ctx_t ctx;
+        ctx.sampling = [](sd_ctx_t* c) { colored(c, 42); };
+        const auto opt = options();
+        replacement_id = opt.request_id;
+        assert(run(ctx, opt) == SD_STATUS_OK);
+        flag.clear();
+    };
+    sd_dart_preview_t meta{};
+    read_frame(requests[0], meta, 9);
+    assert(sd_dart_preview_read(requests[1], 0, &meta, nullptr, 0) == SD_DART_PREVIEW_READ_EMPTY);
+    assert(meta.sequence == 0 && meta.dropped == 0);
+    for (size_t i = 2; i < requests.size(); ++i) read_frame(requests[i], meta, 9);
+    read_frame(replacement_id, meta, 42);
+}
+
 void test_contended_last_frame() {
     sd_ctx_t ctx;
     ctx.sampling = [](sd_ctx_t* c) {
@@ -302,16 +327,10 @@ void test_contended_last_frame() {
     assert(run(ctx, options()) == SD_STATUS_OK);
 }
 
+template <bool contended>
 void test_reuse_during_read() {
-    uint64_t oldest = 0;
-    for (size_t i = 0; i < 4; ++i) {
-        sd_ctx_t ctx;
-        ctx.sampling = [](sd_ctx_t* c) { colored(c, 7); };
-        const auto opt = options();
-        if (i == 0) oldest = opt.request_id;
-        assert(run(ctx, opt) == SD_STATUS_OK);
-    }
-    before_read = [](uint64_t request, std::atomic_flag&) {
+    const auto oldest = fill_slots()[0];
+    before_read = [](uint64_t request, std::atomic_flag& flag) {
         before_read = nullptr;
         inspect_reuse = request;
         sd_ctx_t ctx;
@@ -320,10 +339,17 @@ void test_reuse_during_read() {
         replacement_id = opt.request_id;
         assert(run(ctx, opt) == SD_STATUS_OK);
         assert(!inspect_reuse);
+        if constexpr (contended) assert(!flag.test_and_set());
     };
     sd_dart_preview_t meta{};
     assert(sd_dart_preview_read(oldest, 0, &meta, nullptr, 0) == SD_DART_PREVIEW_READ_EMPTY);
     assert(meta.sequence == 0 && meta.dropped == 0);
+    if constexpr (contended) {
+        before_read = [](uint64_t, std::atomic_flag& flag) {
+            before_read = nullptr;
+            flag.clear();
+        };
+    }
     read_frame(replacement_id, meta, 42);
 }
 
@@ -415,8 +441,10 @@ int main(int argc, char** argv) {
     assert(!sd_dart_ctx_supports_preview_v1(&ctx, SD_DART_PREVIEW_MODE_PROJ));
     test_options();
     test_slot_retention();
+    test_claim_while_reading();
     test_contended_last_frame();
-    test_reuse_during_read();
+    test_reuse_during_read<false>();
+    test_reuse_during_read<true>();
     test_latest();
     test_restore();
     test_stale_callback();

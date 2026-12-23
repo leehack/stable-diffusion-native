@@ -90,9 +90,11 @@ struct sd_ctx_t {
     int registrations = 0;
     std::mutex engine_mutex;
     bool hold_cancel_mutex = false;
+    std::atomic<bool> cancel_entered{false};
     std::atomic<bool> cancel_has_engine{false};
     std::atomic<bool> release_cancel{false};
     std::atomic<bool> setter_entered{false};
+    std::atomic<bool> release_setter{true};
 };
 
 sd_ctx_t* create_raw(const sd_ctx_opt_t* options) {
@@ -1213,6 +1215,33 @@ int test_preview_registration_during_cancel() {
         CHECK(status == SD_STATUS_OK);
         CHECK(context->preview_registered == (registration != nullptr));
     }
+    for (auto registration : {callback, static_cast<sd_generation_progress_cb_t>(nullptr)}) {
+        context->setter_entered = false;
+        context->release_setter = false;
+        context->cancel_entered = false;
+        std::thread setter([&] {
+            CHECK(sd_dart_preview_register(context, registration, nullptr, nullptr) == SD_STATUS_OK);
+        });
+        while (!context->setter_entered.load()) std::this_thread::yield();
+
+        std::atomic<bool> cancelling{false};
+        std::thread cancel([&] {
+            cancelling = true;
+            sd_dart_cancel_generation(context, SD_CANCEL_RESET);
+        });
+        while (!cancelling.load()) std::this_thread::yield();
+        // Dropping the registry lock early lets cancel reach upstream even
+        // though it cannot acquire the engine mutex until the setter returns.
+        for (int elapsed = 0; elapsed < 250 && !context->cancel_entered.load(); ++elapsed) {
+            sleep_ms(1);
+        }
+        CHECK(!context->cancel_entered.load());
+        context->release_setter = true;
+        setter.join();
+        cancel.join();
+        CHECK(context->cancel_entered.load());
+        CHECK(context->preview_registered == (registration != nullptr));
+    }
     sd_dart_exit_free(context);
     return 0;
 }
@@ -1988,11 +2017,19 @@ void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t*) {}
 
 bool sd_dart_progress_enabled() { return progress_enabled; }
 
+static std::unique_lock<std::mutex> lock_progress_setter(sd_ctx_t* context) {
+    std::unique_lock<std::mutex> engine(context->engine_mutex, std::try_to_lock);
+    context->setter_entered = true;
+    if (engine.owns_lock()) {
+        while (!context->release_setter.load()) std::this_thread::yield();
+    }
+    return engine;
+}
+
 sd_status_t sd_ctx_set_progress_callback(sd_ctx_t* context, sd_generation_progress_cb_t callback,
                                          void*, const sd_progress_options_t*) {
     CHECK(callback);
-    std::unique_lock<std::mutex> engine(context->engine_mutex, std::try_to_lock);
-    context->setter_entered = true;
+    const auto engine = lock_progress_setter(context);
     if (!engine.owns_lock()) return SD_STATUS_BUSY;
     CHECK(!context->preview_registered);
     ++context->registrations;
@@ -2014,8 +2051,7 @@ sd_status_t sd_dart_preview_run(sd_ctx_t* context, const sd_img_gen_opt_t* optio
 }
 
 sd_status_t sd_dart_progress_restore(sd_ctx_t* context, bool record) {
-    std::unique_lock<std::mutex> engine(context->engine_mutex, std::try_to_lock);
-    context->setter_entered = true;
+    const auto engine = lock_progress_setter(context);
     if (!engine.owns_lock() || context->refuse_restore) return SD_STATUS_BUSY;
     ++context->registrations;
     context->preview_registered = false;
@@ -2079,6 +2115,7 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
 
 void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     if (sd_ctx->hold_cancel_mutex) {
+        sd_ctx->cancel_entered = true;
         std::lock_guard<std::mutex> engine(sd_ctx->engine_mutex);
         sd_ctx->cancel_has_engine = true;
         while (!sd_ctx->release_cancel.load()) std::this_thread::yield();
