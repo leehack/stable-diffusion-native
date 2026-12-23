@@ -31,6 +31,7 @@ HARNESS = REPO_ROOT / "tests" / "dart" / "progress_stress.dart"
 IMAGES_HARNESS = REPO_ROOT / "tests" / "dart" / "progress_images.dart"
 SOURCES = [
     REPO_ROOT / "src" / "sd_dart_wrapper.cpp",
+    REPO_ROOT / "src" / "sd_dart_preview.cpp",
     REPO_ROOT / "tests" / "native" / "progress_stress.cpp",
 ]
 INCLUDE_DIRS = [
@@ -39,7 +40,7 @@ INCLUDE_DIRS = [
 ]
 COMPILER = os.environ.get("CXX") or shutil.which("c++")
 DART = shutil.which("dart")
-DESIGNS = ("poll", "raw", "locked")
+DESIGNS = ("poll", "preview", "raw", "locked")
 OWNERS = ("main", "background", "killed")
 REPORT_MS = 1500
 CONTROL_REPORT_MS = 10000
@@ -143,6 +144,13 @@ class ProgressStressTest(unittest.TestCase):
                     outcomes = run_configuration(self.library, "poll", owner, allocating,
                                                  gap_us=0, runs=self.runs)
                     self.assertEqual({"clean": self.runs}, dict(outcomes))
+
+    def test_preview_polling_survives_owner_shutdown(self) -> None:
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                outcomes = run_configuration(self.library, "preview", owner, allocating=2,
+                                             gap_us=LOSSLESS_GAP_US, runs=self.runs)
+                self.assertEqual({"clean": self.runs}, dict(outcomes))
 
     def test_polling_loses_no_report_the_library_still_keeps(self) -> None:
         for owner in OWNERS:

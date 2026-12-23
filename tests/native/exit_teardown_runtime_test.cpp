@@ -517,6 +517,82 @@ int test_generate_wait(const char* model, const char* backend) {
     return kNotChecked;
 }
 
+int test_preview_exit(const char* model, const char* backend) {
+    expect_teardown_at_exit(1);
+    start_heartbeat();
+    auto* context = load(model, backend);
+    witness.engine.store(engine_of(context));
+    expect_contexts_freed_first();
+    const sd_dart_preview_opt_t preview{
+        sd_dart_preview_next_id(), SD_DART_PREVIEW_MODE_PROJ, 1, 0};
+    std::thread([context, preview] {
+        auto options = image_test::image_options(image_size, 40);
+        sd_result_t* result = nullptr;
+        const auto status = sd_dart_generate_image_preview_v1(context, options.get(), &preview, &result);
+        sd_result_free(result);
+        char error[4096]{};
+        sd_dart_last_error(error, sizeof(error));
+        std::fprintf(stderr, "preview generation returned before exit (%s, status %d): %s\n",
+                     sd_get_model_version_name(context), status, error);
+        std::_Exit(1);
+    }).detach();
+    sd_dart_preview_t frame{};
+    while (sd_dart_preview_read(preview.request_id, 0, &frame, nullptr, 0) !=
+           SD_DART_PREVIEW_READ_TOO_SMALL) {
+        sleep_ms(1);
+    }
+    CHECK(frame.step < frame.steps);
+    std::printf("exiting during preview step %d/%d on %s\n", frame.step, frame.steps, backend);
+    std::fflush(stdout);
+    teardown_requested.store(true);
+    std::exit(kNotChecked);
+}
+
+int test_preview_cancel(const char* model, const char* backend) {
+    auto* context = load(model, backend);
+    auto options = image_test::image_options(image_size, 4);
+    int failures = 0;
+    constexpr int attempts = 200;
+    for (const auto mode : {SD_CANCEL_RESET, SD_CANCEL_ALL}) {
+        int ready_frames = 0, cancelled = 0, finished = 0, busy = 0, other = 0;
+        for (int i = 0; i < attempts; ++i) {
+            const sd_dart_preview_opt_t preview{
+                sd_dart_preview_next_id(), SD_DART_PREVIEW_MODE_PROJ, 1, 0};
+            std::atomic<bool> done{false};
+            bool sampled = false;
+            std::thread canceller([&] {
+                while (!done.load()) {
+                    sd_dart_preview_t frame{};
+                    if (sd_dart_preview_read(preview.request_id, 0, &frame, nullptr, 0) ==
+                        SD_DART_PREVIEW_READ_TOO_SMALL) {
+                        sampled = true;
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+                while (!done.load()) sd_dart_cancel_generation(context, mode);
+            });
+            sd_result_t* image = nullptr;
+            const auto status = sd_dart_generate_image_preview_v1(context, options.get(), &preview, &image);
+            done = true;
+            canceller.join();
+            ready_frames += sampled;
+            if (status == SD_STATUS_OK && image) ++finished;
+            else if (status == SD_STATUS_CANCELLED && !image) ++cancelled;
+            else if (status == SD_STATUS_BUSY && !image) ++busy;
+            else ++other;
+            sd_result_free(image);
+        }
+        std::printf("preview cancel %s: attempts=%d frames=%d ok=%d cancelled=%d busy=%d other=%d\n",
+                    mode == SD_CANCEL_ALL ? "ALL" : "RESET", attempts,
+                    ready_frames, finished, cancelled, busy, other);
+        if (busy || other || !ready_frames ||
+            (mode == SD_CANCEL_RESET ? finished != attempts : cancelled == 0)) ++failures;
+    }
+    sd_dart_exit_free(context);
+    return failures;
+}
+
 // A load in flight when the process exits: teardown waits for it, and the
 // context it creates is tracked and freed although teardown has begun.
 int test_load_wait(const char* model, const char* backend) {
@@ -877,6 +953,12 @@ int main(int argc, char** argv) {
         }
         if (scenario == "cancel") {
             return test_cancel(model, backend);
+        }
+        if (scenario == "preview-cancel") {
+            return test_preview_cancel(model, backend);
+        }
+        if (scenario == "preview-exit") {
+            return test_preview_exit(model, backend);
         }
         if (scenario == "generate-wait") {
             return test_generate_wait(model, backend);

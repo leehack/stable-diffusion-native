@@ -70,6 +70,7 @@ const int batchSize = 256;
 
 int progressSeen = 0;
 int progressMissed = 0;
+int previewSequence = 0;
 
 void fail(int code, String message) {
   stderr.writeln('stress: $message');
@@ -78,7 +79,7 @@ void fail(int code, String message) {
 
 void consumeProgress(String libraryPath, String design, bool lossless) {
   final library = DynamicLibrary.open(libraryPath);
-  if (design == 'poll') {
+  if (design == 'poll' || design == 'preview') {
     library.lookupFunction<Void Function(), void Function()>(
       'stress_enable_progress',
     )();
@@ -94,8 +95,15 @@ void consumeProgress(String libraryPath, String design, bool lossless) {
         >('malloc');
     final reports = malloc(batchSize * sizeOf<Progress>()).cast<Progress>();
     final latest = malloc(sizeOf<Uint64>()).cast<Uint64>();
+    final readPreview = design == 'preview'
+        ? library.lookupFunction<Uint64 Function(Uint64), int Function(int)>(
+            'stress_read_preview',
+          )
+        : null;
     var after = 0;
     keptTimer = Timer.periodic(const Duration(milliseconds: 1), (_) {
+      final sequence = readPreview?.call(previewSequence) ?? 0;
+      if (sequence != 0) previewSequence = sequence;
       for (var call = 0; call < 64; call++) {
         final count = read(after, reports, batchSize, latest);
         for (var i = 0; i < count; i++) {
@@ -163,15 +171,19 @@ void owner((SendPort, String, String, bool) arguments) {
   final (ready, libraryPath, design, lossless) = arguments;
   consumeProgress(libraryPath, design, lossless);
   final commands = ReceivePort();
-  commands.listen((_) => ready.send((progressSeen, progressMissed)));
+  commands.listen(
+    (_) => ready.send((progressSeen, progressMissed, previewSequence)),
+  );
   ready.send(commands.sendPort);
 }
 
-void worker((SendPort, String, int, int) arguments) {
-  final (started, libraryPath, reportMs, gapUs) = arguments;
+void worker((SendPort, String, int, int, String) arguments) {
+  final (started, libraryPath, reportMs, gapUs, design) = arguments;
   final report = DynamicLibrary.open(libraryPath)
       .lookupFunction<Long Function(Int, Int), int Function(int, int)>(
-        'stress_report_progress',
+        design == 'preview'
+            ? 'stress_report_previews'
+            : 'stress_report_progress',
       );
   started.send('reporting');
   report(reportMs, gapUs);
@@ -202,7 +214,7 @@ Future<void> main(List<String> arguments) async {
   final messages = ReceivePort();
   final started = Completer<void>();
   final ownerPort = Completer<SendPort>();
-  final ownerStats = Completer<(int, int)>();
+  final ownerStats = Completer<(int, int, int)>();
   var workerReported = false;
   messages.listen((message) {
     switch (message) {
@@ -212,8 +224,8 @@ Future<void> main(List<String> arguments) async {
         workerReported = true;
       case final SendPort port:
         ownerPort.complete(port);
-      case (final int seen, final int missed):
-        ownerStats.complete((seen, missed));
+      case (final int seen, final int missed, final int previews):
+        ownerStats.complete((seen, missed, previews));
     }
   });
   Isolate? ownerIsolate;
@@ -237,20 +249,28 @@ Future<void> main(List<String> arguments) async {
     libraryPath,
     reportMs,
     gapUs,
+    design,
   ));
   await started.future;
 
   await Future<void>.delayed(dieAfter);
-  var (seen, missed) = (progressSeen, progressMissed);
+  var (seen, missed, previews) = (
+    progressSeen,
+    progressMissed,
+    previewSequence,
+  );
   if (ownerCommands != null) {
     ownerCommands.send(null);
-    (seen, missed) = await ownerStats.future;
+    (seen, missed, previews) = await ownerStats.future;
   }
   if (workerReported) {
     fail(3, 'the native call returned before the owner died');
   }
   if (seen == 0) {
     fail(5, 'the owner saw no progress');
+  }
+  if (design == 'preview' && previews == 0) {
+    fail(7, 'the owner saw no preview');
   }
   if (ownerLayout == 'killed') {
     final exited = ReceivePort();

@@ -38,7 +38,9 @@ static_assert(std::is_trivially_destructible<Recorder>::value, "Recorder must ou
 static_assert(std::atomic<uint64_t>::is_always_lock_free, "reading must not take a lock");
 Recorder recorder;
 
-void record_progress(const sd_generation_progress_t* progress, void*) {
+}  // namespace
+
+void sd_dart_progress_record_sampling(const sd_generation_progress_t* progress, void*) {
     if (std::strcmp(progress->stage, "sampling") != 0 || !progress->stage_data) {
         return;
     }
@@ -56,18 +58,18 @@ void record_progress(const sd_generation_progress_t* progress, void*) {
     recorder.writing.clear();
 }
 
-}  // namespace
-
 void sd_dart_progress_enable(void) {
     recorder.enabled.store(true);
 }
 
-sd_status_t sd_dart_progress_attach(sd_ctx_t* ctx) {
-    if (!recorder.enabled.load()) {
-        return SD_STATUS_OK;
-    }
+bool sd_dart_progress_enabled() {
+    return recorder.enabled.load();
+}
+
+sd_status_t sd_dart_progress_restore(sd_ctx_t* ctx, bool record) {
     const sd_progress_options_t options{};
-    return sd_ctx_set_progress_callback(ctx, record_progress, nullptr, &options);
+    return sd_ctx_set_progress_callback(ctx, record ? sd_dart_progress_record_sampling : nullptr,
+                                         nullptr, &options);
 }
 
 size_t sd_dart_progress_read(uint64_t after,

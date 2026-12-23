@@ -5,10 +5,15 @@
 #include "sd_dart_internal.h"
 #include "sd_dart_wrapper.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
+
+struct sd_tensor_t {
+    uint8_t pixel[3] = {1, 2, 3};
+};
 
 #define STRESS_API extern "C" __attribute__((visibility("default")))
 
@@ -19,6 +24,9 @@ sd_generation_progress_cb_t upstream_callback = nullptr;
 void* upstream_data = nullptr;
 ControlProgress raw_callback = nullptr;
 void* raw_data = nullptr;
+std::atomic<uint64_t> preview_request{0};
+thread_local int preview_ms = 0;
+thread_local int preview_gap = 0;
 
 struct LockedRoute {
     std::recursive_mutex mutex;
@@ -35,6 +43,9 @@ void report(int step, int steps, float time, const char* stage = "sampling") {
     if (upstream_callback) {
         sd_sampling_progress_t sampling{};
         sampling.step_seconds = time;
+        const sd_tensor_t frame;
+        const sd_tensor_t* frames[] = {&frame};
+        if (preview_ms > 0) sampling.denoised = {1, frames};
         const sd_generation_progress_t progress{stage, nullptr, nullptr, step, steps, &sampling};
         upstream_callback(&progress, upstream_data);
     }
@@ -67,7 +78,7 @@ sd_status_t sd_ctx_set_progress_callback(sd_ctx_t*, sd_generation_progress_cb_t 
 
 STRESS_API void stress_enable_progress(void) {
     sd_dart_progress_enable();
-    if (sd_dart_progress_attach(nullptr) != SD_STATUS_OK)
+    if (sd_dart_progress_restore(nullptr, true) != SD_STATUS_OK)
         std::abort();
 }
 
@@ -109,6 +120,52 @@ STRESS_API long stress_report_progress(int milliseconds, int gap_microseconds) {
         sleep_microseconds(gap_microseconds);
     }
     return reports;
+}
+
+sd_tensor_type_t sd_tensor_type(const sd_tensor_t*) { return SD_TENSOR_U8; }
+size_t sd_tensor_rank(const sd_tensor_t*) { return 3; }
+int64_t sd_tensor_dim(const sd_tensor_t*, size_t axis) { return axis == 0 ? 3 : 1; }
+size_t sd_tensor_byte_size(const sd_tensor_t*) { return 3; }
+const void* sd_tensor_data(const sd_tensor_t* t) { return t->pixel; }
+bool sd_ctx_supports_image_generation(const sd_ctx_t*) { return true; }
+const char* sd_get_model_version_name(const sd_ctx_t*) { return "SD 2.x"; }
+const char* sd_get_last_error() { return ""; }
+void sd_dart_log_load_rejected(const char*) { std::abort(); }
+
+sd_status_t sd_generate_image(sd_ctx_t*, const sd_img_gen_opt_t*, sd_result_t**) {
+    stress_report_progress(preview_ms, preview_gap);
+    return SD_STATUS_OK;
+}
+
+sd_status_t sd_dart_preview_register(sd_ctx_t* ctx, sd_generation_progress_cb_t callback,
+                                     void* data, const sd_progress_options_t* options) {
+    return callback ? sd_ctx_set_progress_callback(ctx, callback, data, options)
+                    : sd_dart_progress_restore(ctx, true);
+}
+
+STRESS_API long stress_report_previews(int milliseconds, int gap_microseconds) {
+    const uint64_t id = sd_dart_preview_next_id();
+    preview_request.store(id);
+    preview_ms = milliseconds;
+    preview_gap = gap_microseconds;
+    const sd_dart_preview_opt_t preview{id, SD_DART_PREVIEW_MODE_PROJ, 1, 0};
+    // The upstream stand-in does not dereference the context.
+    auto* context = reinterpret_cast<sd_ctx_t*>(&preview_request);
+    sd_result_t* out = nullptr;
+    if (sd_dart_preview_run(context, nullptr, &preview, &out, true) != SD_STATUS_OK)
+        std::abort();
+    return 0;
+}
+
+STRESS_API uint64_t stress_read_preview(uint64_t after) {
+    sd_dart_preview_t frame{};
+    uint8_t pixels[3]{};
+    const auto status = sd_dart_preview_read(preview_request.load(), after, &frame, pixels, sizeof(pixels));
+    if (status == SD_DART_PREVIEW_READ_EMPTY) return 0;
+    if (status != SD_DART_PREVIEW_READ_OK || frame.byte_size != 3 ||
+        pixels[0] != 1 || pixels[1] != 2 || pixels[2] != 3)
+        std::abort();
+    return frame.sequence;
 }
 
 // Plays generate_image() for a batch, reporting what upstream reports: every

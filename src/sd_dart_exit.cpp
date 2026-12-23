@@ -33,6 +33,8 @@ struct Entry {
     uint64_t order           = 0;
     bool backend_failed      = false;
     bool control_net         = false;
+    bool record_progress     = false;
+    bool preview_registered = false;
 };
 
 // A thread that just left a call in flight usually still makes short calls on
@@ -140,7 +142,8 @@ void arm() {
 #endif
 }
 
-bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage, bool control_net = false) {
+bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage,
+            bool control_net = false, bool record_progress = false) {
     if (object == nullptr || free_fn == nullptr ||
         stage < SD_DART_EXIT_STAGE_CONTEXT_USER || stage > SD_DART_EXIT_STAGE_RESOURCE) {
         return false;
@@ -151,7 +154,7 @@ bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int3
         if (!admit(registry, lock)) {
             return false;
         }
-        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++, false, control_net};
+        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++, false, control_net, record_progress};
     }
     arm();
     return true;
@@ -469,16 +472,19 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
         sd_dart_ctx_require_intrinsic_tiny_impl(context);
     }
     sd_dart_graph_split_install();
-    const auto progress = sd_dart_progress_attach(context);
-    if (progress != SD_STATUS_OK) {
-        return record_upstream_failure(progress);
+    const bool record_progress = sd_dart_progress_enabled();
+    if (record_progress) {
+        const auto progress = sd_dart_progress_restore(context, true);
+        if (progress != SD_STATUS_OK) {
+            return record_upstream_failure(progress);
+        }
     }
     bool control_net = false;
     const auto prepared = sd_dart_ctx_prepare_components_impl(context, &control_net);
     if (prepared != SD_STATUS_OK) {
         return record_upstream_failure(prepared);
     }
-    if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net)) {
+    if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net, record_progress)) {
         return SD_STATUS_BUSY;
     }
     *out = owned.release();
@@ -515,7 +521,8 @@ struct RequiredLorasScope {
 };
 
 sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
-                             sd_result_t** out, bool loras_required) {
+                             sd_result_t** out, bool loras_required,
+                             const sd_dart_preview_opt_t* preview = nullptr, bool with_preview = false) {
     Call call(kWorkCall);
     if (out) *out = nullptr;
     if (!call.counted) return SD_STATUS_BUSY;
@@ -527,21 +534,35 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
         return SD_STATUS_INVALID_ARGUMENT;
     }
     Registry& registry = state();
-    bool context_failed = false;
+    Entry entry;
+    sd_status_t registration = SD_STATUS_OK;
     {
         std::lock_guard<std::mutex> lock(registry.mutex);
         const auto found = registry.objects.find(context);
-        context_failed = found != registry.objects.end() && found->second.backend_failed;
+        if (found != registry.objects.end()) {
+            entry = found->second;
+            if (entry.preview_registered && !entry.backend_failed) {
+                registration = sd_dart_progress_restore(context, entry.record_progress);
+                if (registration == SD_STATUS_OK) found->second.preview_registered = false;
+            }
+        }
     }
-    if (context_failed) {
+    if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
+    if (entry.backend_failed) {
         sd_dart_log_generation_failed();
         return SD_STATUS_GENERATION_FAILED;
     }
 
+    if (with_preview && entry.cancel_fn != cancel_context) {
+        sd_dart_log_load_rejected("Preview generation requires a context created by the native wrapper.");
+        return SD_STATUS_INVALID_ARGUMENT;
+    }
     const uint64_t before = sd_dart_log_backend_failures();
     RequiredLorasScope scope(loras_required);
     sd_result_t* result = nullptr;
-    const auto status = sd_generate_image(context, options, &result);
+    const auto status = with_preview
+        ? sd_dart_preview_run(context, options, preview, &result, entry.record_progress)
+        : sd_generate_image(context, options, &result);
     if (sd_dart_log_backend_failures() != before) {
         {
             std::lock_guard<std::mutex> lock(registry.mutex);
@@ -554,7 +575,7 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
     }
     if (status != SD_STATUS_OK) {
         sd_result_free(result);
-        return record_upstream_failure(status);
+        return with_preview ? status : record_upstream_failure(status);
     }
     *out = result;
     return SD_STATUS_OK;
@@ -572,6 +593,28 @@ sd_status_t sd_dart_generate_image_v2(sd_ctx_t* context, const sd_img_gen_opt_t*
 
 sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* context, const sd_img_gen_opt_t* options, sd_result_t** out) {
     return guarded_generate(context, options, out, true);
+}
+
+sd_status_t sd_dart_generate_image_preview_v1(sd_ctx_t* context, const sd_img_gen_opt_t* options,
+                                             const sd_dart_preview_opt_t* preview, sd_result_t** out) {
+    return guarded_generate(context, options, out, false, preview, true);
+}
+
+sd_status_t sd_dart_preview_register(sd_ctx_t* context, sd_generation_progress_cb_t callback,
+                                     void* data, const sd_progress_options_t* options) {
+    Registry& registry = state();
+    // Both cancellation paths take the registry lock before the engine lock.
+    // Upstream invokes the recorder without either lock held by the wrapper.
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.objects.find(context);
+    if (found == registry.objects.end() || found->second.cancel_fn != cancel_context) {
+        return SD_STATUS_INVALID_ARGUMENT;
+    }
+    const auto status = callback
+        ? sd_ctx_set_progress_callback(context, callback, data, options)
+        : sd_dart_progress_restore(context, found->second.record_progress);
+    if (status == SD_STATUS_OK) found->second.preview_registered = callback != nullptr;
+    return status;
 }
 
 void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
