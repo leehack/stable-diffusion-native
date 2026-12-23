@@ -116,6 +116,44 @@ do {
 dies while a native call is reporting progress, and one that polls a batch of
 images; see its docstring.
 
+### Sampling previews
+
+| Function | Behavior |
+| --- | --- |
+| `sd_dart_preview_next_id` | Returns a nonzero token for one request. Use each token once. |
+| `sd_dart_ctx_supports_preview_v1` | Checks whether this image model supports single-frame RGB projection. |
+| `sd_dart_generate_image_preview_v1` | Generates with the same teardown guard as `sd_dart_generate_image_v2`, recording opt-in sampling previews. |
+| `sd_dart_preview_read` | Copies the latest frame newer than the caller's sequence into caller-owned storage. |
+
+Use a wrapper-created context and leave its progress callback under wrapper
+ownership. Give the preview generation call exclusive use of that context until
+it returns. Cancellation and preview polling may run on other threads.
+The wrapper serializes progress registration with cancellation. If a raw
+operation interferes with restoration, the request retains its generation
+status and result. The wrapper logs the restore failure and reestablishes
+the original registration before the next wrapper generation samples.
+
+V1 accepts `SD_DART_PREVIEW_MODE_PROJ` with a positive step interval.
+Projection runs on the latent grid without decoding the VAE. The v1 capability check excludes pixel-space
+models, whose full-size frames can exceed the cap at normal image sizes.
+It also excludes Qwen Image 2.1, which uses alpha projection, Qwen Image
+Layered, which emits several frames per step, and video models. A preview is
+provisional RGB data. Use the generation result as the final image.
+
+The library copies one frame into a fixed slot before upstream's callback
+returns. Each of the four slots holds up to `SD_DART_PREVIEW_MAX_BYTES`
+(256 KiB), and a fifth simultaneous request returns `SD_STATUS_BUSY`. Set
+`max_bytes` to zero for the default cap or a smaller value to drop larger
+frames. Poll from any thread without using the context. A poll returns
+`SD_DART_PREVIEW_READ_EMPTY` if there is no newer frame, the slot is busy, or
+another request has reused it. For a known request, even `EMPTY` returns the
+latest sequence and drop count. `SD_DART_PREVIEW_READ_TOO_SMALL` reports the
+required size without consuming the frame. Writers skip busy slots, including
+on the last step, so a thread suspended during process exit cannot hold up
+generation. The drop count includes skipped, invalid, and unread replaced
+frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
+can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
+
 ### Exit teardown
 
 ```c

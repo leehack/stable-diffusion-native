@@ -5,6 +5,7 @@
 // Each scenario runs in its own process: teardown runs once per process and
 // leaves the registry unusable from other threads.
 
+#include "sd_dart_internal.h"
 #include "sd_dart_wrapper.h"
 
 #include "ggml-backend.h"
@@ -83,6 +84,15 @@ struct sd_ctx_t {
     std::atomic<int> cancel{SD_CANCEL_RESET};
     std::atomic<int> cancel_requests{0};
     std::atomic<bool> generating{false};
+    bool records_progress = false;
+    bool preview_registered = false;
+    bool refuse_restore = false;
+    int registrations = 0;
+    std::mutex engine_mutex;
+    bool hold_cancel_mutex = false;
+    std::atomic<bool> cancel_has_engine{false};
+    std::atomic<bool> release_cancel{false};
+    std::atomic<bool> setter_entered{false};
 };
 
 sd_ctx_t* create_raw(const sd_ctx_opt_t* options) {
@@ -253,6 +263,9 @@ std::atomic<bool> last_load_batched_cfg{false};
 std::atomic<int> last_load_threads{0};
 std::atomic<const sd_img_gen_opt_t*> last_request{nullptr};
 std::atomic<sd_result_t**> last_result_out{nullptr};
+bool progress_enabled = true;
+const sd_dart_preview_opt_t* last_preview = nullptr;
+bool last_preview_progress = false;
 
 // Teardown blocks a thread that reaches the registry outside a call in
 // flight. This one keeps reaching it, so when its count stops after the
@@ -1116,6 +1129,94 @@ int test_load_in_flight() {
 // A generation in flight when teardown begins: teardown cancels it, waits for
 // it to end and only then frees its context. The stand-in clears the first
 // cancellation the way generate_image() clears one that precedes its start.
+int test_preview_routing() {
+    sd_ctx_opt_t params{};
+    sd_img_gen_opt_t request{};
+    const sd_dart_preview_opt_t preview{1, SD_DART_PREVIEW_MODE_PROJ, 2, 0};
+    sd_result_t* result = nullptr;
+    auto* raw = create_raw(&params);
+    CHECK(sd_dart_generate_image_preview_v1(raw, &request, &preview, &result) ==
+          SD_STATUS_INVALID_ARGUMENT);
+    CHECK(!result && !last_preview);
+    sd_ctx_free(raw);
+
+    progress_enabled = false;
+    auto* unrecorded = create_tracked(&params);
+    CHECK(unrecorded && unrecorded->registrations == 0);
+    progress_enabled = true;
+    auto* recorded = create_tracked(&params);
+    CHECK(recorded && recorded->registrations == 1 && recorded->records_progress);
+
+    for (auto* ctx : {unrecorded, recorded}) {
+        const bool baseline = ctx == recorded;
+        CHECK(sd_dart_generate_image_preview_v1(ctx, &request, &preview, &result) == SD_STATUS_OK);
+        CHECK(result && last_preview == &preview && last_request.load() == &request);
+        CHECK(last_preview_progress == baseline && ctx->records_progress == baseline);
+        CHECK(!ctx->preview_registered);
+        sd_result_free(result);
+
+        // An unguarded native call can still make the setter return BUSY.
+        // Preserve the result, and restore the baseline before either route
+        // starts another generation.
+        for (bool next_preview : {false, true}) {
+            ctx->refuse_restore = true;
+            CHECK(sd_dart_generate_image_preview_v1(ctx, &request, &preview, &result) == SD_STATUS_OK);
+            CHECK(result && ctx->preview_registered);
+            sd_result_free(result);
+            ctx->refuse_restore = false;
+            if (next_preview) {
+                CHECK(sd_dart_generate_image_preview_v1(ctx, &request, &preview, &result) == SD_STATUS_OK);
+            } else {
+                run_generation.store(+[](sd_ctx_t* context) {
+                    CHECK(!context->preview_registered);
+                    return true;
+                });
+                CHECK(sd_dart_generate_image_v2(ctx, &request, &result) == SD_STATUS_OK);
+                run_generation.store(nullptr);
+            }
+            CHECK(result && !ctx->preview_registered && ctx->records_progress == baseline);
+            sd_result_free(result);
+        }
+        sd_dart_exit_free(ctx);
+    }
+    return 0;
+}
+
+int test_preview_registration_during_cancel() {
+    sd_ctx_opt_t params{};
+    auto* context = create_tracked(&params);
+    CHECK(context);
+    context->hold_cancel_mutex = true;
+    const auto callback = +[](const sd_generation_progress_t*, void*) {};
+    for (auto registration : {callback, static_cast<sd_generation_progress_cb_t>(nullptr)}) {
+        context->cancel_has_engine = false;
+        context->release_cancel = false;
+        context->setter_entered = false;
+        std::thread cancel([&] { sd_dart_cancel_generation(context, SD_CANCEL_RESET); });
+        while (!context->cancel_has_engine.load()) std::this_thread::yield();
+
+        std::atomic<bool> registering{false};
+        sd_status_t status = SD_STATUS_BUSY;
+        std::thread setter([&] {
+            registering = true;
+            status = sd_dart_preview_register(context, registration, nullptr, nullptr);
+        });
+        while (!registering.load()) std::this_thread::yield();
+        // A missing registry lock lets the setter try the engine mutex while
+        // cancellation still holds it. Give that path time to reach the setter.
+        for (int elapsed = 0; elapsed < 250 && !context->setter_entered.load(); ++elapsed) {
+            sleep_ms(1);
+        }
+        context->release_cancel = true;
+        cancel.join();
+        setter.join();
+        CHECK(status == SD_STATUS_OK);
+        CHECK(context->preview_registered == (registration != nullptr));
+    }
+    sd_dart_exit_free(context);
+    return 0;
+}
+
 int test_generate_in_flight() {
     track_out_of_stage_order();
     sd_dart_exit_set_wait_ms(30000, 30000);
@@ -1885,7 +1986,40 @@ bool sd_dgl_ctx_set(sd_dgl_ctx_t* execution, const char* name, const char* value
 
 void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t*) {}
 
-sd_status_t sd_dart_progress_attach(sd_ctx_t*) {
+bool sd_dart_progress_enabled() { return progress_enabled; }
+
+sd_status_t sd_ctx_set_progress_callback(sd_ctx_t* context, sd_generation_progress_cb_t callback,
+                                         void*, const sd_progress_options_t*) {
+    CHECK(callback);
+    std::unique_lock<std::mutex> engine(context->engine_mutex, std::try_to_lock);
+    context->setter_entered = true;
+    if (!engine.owns_lock()) return SD_STATUS_BUSY;
+    CHECK(!context->preview_registered);
+    ++context->registrations;
+    context->preview_registered = true;
+    return SD_STATUS_OK;
+}
+
+sd_status_t sd_dart_preview_run(sd_ctx_t* context, const sd_img_gen_opt_t* options,
+                                const sd_dart_preview_opt_t* preview, sd_result_t** out,
+                                bool record) {
+    last_preview = preview;
+    last_preview_progress = record;
+    CHECK(sd_dart_preview_register(context, +[](const sd_generation_progress_t*, void*) {},
+                                    nullptr, nullptr) == SD_STATUS_OK);
+    const auto status = sd_generate_image(context, options, out);
+    CHECK(sd_dart_preview_register(context, nullptr, nullptr, nullptr) ==
+          (context->refuse_restore ? SD_STATUS_BUSY : SD_STATUS_OK));
+    return status;
+}
+
+sd_status_t sd_dart_progress_restore(sd_ctx_t* context, bool record) {
+    std::unique_lock<std::mutex> engine(context->engine_mutex, std::try_to_lock);
+    context->setter_entered = true;
+    if (!engine.owns_lock() || context->refuse_restore) return SD_STATUS_BUSY;
+    ++context->registrations;
+    context->preview_registered = false;
+    context->records_progress = record;
     return SD_STATUS_OK;
 }
 
@@ -1944,6 +2078,11 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
 }
 
 void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
+    if (sd_ctx->hold_cancel_mutex) {
+        std::lock_guard<std::mutex> engine(sd_ctx->engine_mutex);
+        sd_ctx->cancel_has_engine = true;
+        while (!sd_ctx->release_cancel.load()) std::this_thread::yield();
+    }
     sd_ctx->cancel.store(mode);
     sd_ctx->cancel_requests.fetch_add(1);
 }
@@ -2086,6 +2225,8 @@ int main(int argc, char** argv) {
         {"cancel", test_cancel},
         {"load-in-flight", test_load_in_flight},
         {"generate-in-flight", test_generate_in_flight},
+        {"preview-routing", test_preview_routing},
+        {"preview-register-during-cancel", test_preview_registration_during_cancel},
         {"device-memory-in-flight", test_device_memory_in_flight},
         {"device-count-in-flight", test_device_count_in_flight},
         {"device-query-timeout", test_device_query_timeout},

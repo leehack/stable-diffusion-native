@@ -235,6 +235,72 @@ SD_API sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* ctx,
                                                            const sd_img_gen_opt_t* options,
                                                            sd_result_t** result_out);
 
+enum sd_dart_preview_mode_t {
+    SD_DART_PREVIEW_MODE_PROJ = 1,
+};
+
+enum { SD_DART_PREVIEW_MAX_BYTES = 262144 };
+
+enum sd_dart_preview_read_status_t {
+    SD_DART_PREVIEW_READ_EMPTY = 0,
+    SD_DART_PREVIEW_READ_OK = 1,
+    SD_DART_PREVIEW_READ_INVALID = -1,
+    SD_DART_PREVIEW_READ_TOO_SMALL = -2,
+};
+
+typedef struct sd_dart_preview_opt_t {
+    uint64_t request_id;
+    int32_t mode;
+    int32_t interval;
+    uint32_t max_bytes;
+} sd_dart_preview_opt_t;
+
+typedef struct {
+    uint64_t sequence;
+    uint64_t dropped;
+    int32_t step;
+    int32_t steps;
+    int32_t sample_pass;
+    uint32_t width;
+    uint32_t height;
+    uint32_t channels;
+    size_t byte_size;
+} sd_dart_preview_t;
+
+// Issue a nonzero token for one generation. A caller uses each token once.
+SD_API uint64_t sd_dart_preview_next_id(void);
+
+// Whether this model emits RGB projection previews during image sampling.
+SD_API bool sd_dart_ctx_supports_preview_v1(const sd_ctx_t* ctx, int32_t mode);
+
+// As sd_dart_generate_image_v2(), with opt-in previews. Use a context from
+// sd_dart_ctx_create_v2() or sd_dart_ctx_create_intrinsic_tiny_v2() and leave
+// its progress registration under wrapper ownership. This call uses the
+// context exclusively through return, except that cancellation may overlap.
+// V1 accepts PROJ with interval >= 1 and records denoised frames only.
+// Required LoRA enforcement is available only through
+// sd_dart_generate_image_required_loras_v2().
+// max_bytes == 0 selects the full cap. Larger values are clamped.
+// Up to four requests can hold a slot concurrently. No callback enters Dart.
+SD_API sd_status_t sd_dart_generate_image_preview_v1(sd_ctx_t* ctx,
+                                                    const sd_img_gen_opt_t* options,
+                                                    const sd_dart_preview_opt_t* preview,
+                                                    sd_result_t** result_out);
+
+// Copies only the latest frame, with a sequence greater than after_sequence.
+// RGB bytes are interleaved in row-major order. Dropped counts unread frames
+// replaced and frames rejected or skipped under contention. TOO_SMALL fills
+// preview_out without copying pixels or consuming the frame. For a known
+// request, EMPTY still reports sequence and dropped, even if a copy is in
+// progress. Other fields are unspecified on EMPTY. An expired or unknown
+// token returns EMPTY with zero metadata. Polling may continue after return
+// until slot reuse. This call never waits or uses the context.
+SD_API int32_t sd_dart_preview_read(uint64_t request_id,
+                                   uint64_t after_sequence,
+                                   sd_dart_preview_t* preview_out,
+                                   uint8_t* pixels_out,
+                                   size_t pixels_capacity);
+
 // sd_cancel_generation() for a tracked context, callable from any thread while
 // another one generates. Does nothing when `sd_ctx` is not tracked: one that
 // sd_dart_exit_free() or teardown already freed, or one from sd_ctx_create().

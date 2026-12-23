@@ -25,6 +25,7 @@ unless SD_REQUIRE_VULKAN_EXIT is set.
                                     on macOS or Linux
     SD_EXIT_TEARDOWN_RUNS=5         runs per scenario and backend
     CMAKE_BUILD_PARALLEL_LEVEL=4   maximum workers for the ASan runtime build
+    SD_PREVIEW_MODEL_DIR=<dir>      use cached SDXS for C exit during a preview
     SD_EXIT_TEARDOWN_MODEL=<file>   also run the scenarios on this model
     SD_EXIT_TEARDOWN_MODEL_SIZE=256 the image size that model needs
     SD_EXIT_TEARDOWN_LLAMADART=<libllamadart.dylib>
@@ -70,6 +71,8 @@ SANITIZER = os.environ.get("SD_EXIT_TEARDOWN_SANITIZER", "")
 RUNS = int(os.environ.get("SD_EXIT_TEARDOWN_RUNS", "1"))
 REAL_MODEL = os.environ.get("SD_EXIT_TEARDOWN_MODEL", "")
 REAL_MODEL_SIZE = os.environ.get("SD_EXIT_TEARDOWN_MODEL_SIZE", "256")
+PREVIEW_MODEL_DIR = os.environ.get("SD_PREVIEW_MODEL_DIR", "")
+PREVIEW_MODEL = "sdxs-512-tinySDdistilled_Q8_0.gguf"
 SCENARIOS = ("idle", "dispose", "free-quit", "cancel", "generate-wait", "load-wait", "late-load",
              "log", "query-quit")
 # What the others do on a device that cannot compute is load, and free.
@@ -314,6 +317,32 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
                     with self.subTest(scenario=scenario, backend=backend, run=run):
                         result = self.run_scenario(scenario, backend, model, size)
                         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    @unittest.skipUnless(PREVIEW_MODEL_DIR, "set SD_PREVIEW_MODEL_DIR to cached projection models")
+    def test_c_exit_during_a_sampling_preview(self) -> None:
+        model = Path(PREVIEW_MODEL_DIR) / PREVIEW_MODEL
+        self.assertTrue(model.is_file(), f"missing {PREVIEW_MODEL}")
+        for backend in ("MTL0", "cpu"):
+            if backend == "MTL0" and "default" in self.load_only:
+                continue
+            with self.subTest(backend=backend):
+                result = self.run_scenario("preview-exit", backend, model, "256")
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertIn("exiting during preview step", result.stdout)
+                print(result.stdout.strip().splitlines()[-1], flush=True)
+
+    @unittest.skipUnless(PREVIEW_MODEL_DIR and not SANITIZER,
+                         "set SD_PREVIEW_MODEL_DIR for the Metal cancel stress test")
+    def test_preview_restoration_does_not_race_cancel(self) -> None:
+        if "default" in self.load_only:
+            self.skipTest("the Metal backend cannot generate on this host")
+        model = Path(PREVIEW_MODEL_DIR) / PREVIEW_MODEL
+        self.assertTrue(model.is_file(), f"missing {PREVIEW_MODEL}")
+        result = self.run_scenario("preview-cancel", "MTL0", model, "128")
+        for line in result.stdout.splitlines():
+            if line.startswith("preview cancel "):
+                print(line, flush=True)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
 
     def test_frees_tracked_contexts_at_exit(self) -> None:
         self.check_scenarios()

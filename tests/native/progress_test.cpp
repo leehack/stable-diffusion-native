@@ -105,12 +105,13 @@ void test_reads_nothing_before_it_is_enabled() {
 }
 
 void test_registers_per_context_after_enable() {
-    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
+    CHECK(!sd_dart_progress_enabled());
     CHECK(upstream_registrations == 0);
     sd_dart_progress_enable();
     sd_dart_progress_enable();
+    CHECK(sd_dart_progress_enabled());
     CHECK(upstream_registrations == 0);
-    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
+    CHECK(sd_dart_progress_restore(nullptr, true) == SD_STATUS_OK);
     CHECK(upstream_registrations == 1);
     CHECK(upstream_callback.load() != nullptr);
     const sd_generation_progress_t loading{"loading", nullptr, nullptr, 1, 2, nullptr};
@@ -266,7 +267,7 @@ void test_concurrent_reporters_lose_no_report() {
 
 int report_until_exit() {
     sd_dart_progress_enable();
-    CHECK(sd_dart_progress_attach(nullptr) == SD_STATUS_OK);
+    CHECK(sd_dart_progress_restore(nullptr, true) == SD_STATUS_OK);
     for (int i = 0; i < 4; i++) {
         std::thread([] {
             for (uint64_t n = 0;; n++) {

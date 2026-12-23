@@ -11,7 +11,16 @@ void sd_dart_ctx_settings_impl(const sd_ctx_t* ctx, bool* max_vram, bool* auto_f
                                bool* params_backend, bool* backend);
 void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t* ctx);
 sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* ctx, bool* control_net_out);
-sd_status_t sd_dart_progress_attach(sd_ctx_t* ctx);
+bool sd_dart_progress_enabled();
+void sd_dart_progress_record_sampling(const sd_generation_progress_t* progress, void*);
+sd_status_t sd_dart_progress_restore(sd_ctx_t* ctx, bool record);
+
+struct sd_dart_preview_opt_t;
+sd_status_t sd_dart_preview_run(sd_ctx_t* ctx, const sd_img_gen_opt_t* options,
+                                const sd_dart_preview_opt_t* preview, sd_result_t** out,
+                                bool progress_enabled);
+sd_status_t sd_dart_preview_register(sd_ctx_t* ctx, sd_generation_progress_cb_t callback,
+                                     void* data, const sd_progress_options_t* options);
 
 // True on the thread of a sd_dart_generate_image_required_loras_v2() call
 // while upstream's sd_generate_image() runs. The carried
