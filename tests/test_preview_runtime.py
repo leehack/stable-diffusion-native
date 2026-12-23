@@ -25,7 +25,7 @@ class PreviewRuntimeTest(unittest.TestCase):
         backends = ("cpu", "Vulkan0") if LINUX_TARGET and "vulkan" in target.accelerators else (
             ("cpu",) if LINUX_TARGET else ("MTL0", "cpu")
         )
-        with tempfile.TemporaryDirectory(prefix="prev1230-") as directory:
+        with tempfile.TemporaryDirectory(prefix="sd-preview-runtime-") as directory:
             probe = Path(directory) / "preview_runtime_test"
             flags = [f"-fsanitize={SANITIZER}"] if SANITIZER else []
             build_test(library, probe, *flags, source=REPO_ROOT / "tests/native/preview_runtime_test.cpp")

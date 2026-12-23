@@ -106,7 +106,7 @@ class PreviewTest(unittest.TestCase):
     supports = test_progress.ProgressTest.supports
 
     def build_and_run(self, *flags):
-        with tempfile.TemporaryDirectory(prefix="prev1230-") as directory:
+        with tempfile.TemporaryDirectory(prefix="sd-preview-test-") as directory:
             binary = Path(directory) / "preview_test"
             subprocess.run(test_progress.compile_command(binary, SOURCES, "-DSD_DART_PREVIEW_TEST", *flags), check=True)
             for arguments in ([], *[["exit"]] * 5):
@@ -127,7 +127,7 @@ class PreviewTest(unittest.TestCase):
         self.build_and_run(flag)
 
     def test_projection_table(self):
-        with tempfile.TemporaryDirectory(prefix="prev1230-") as directory:
+        with tempfile.TemporaryDirectory(prefix="sd-projection-reference-") as directory:
             source = Path(directory) / "reference.cpp"
             reference = Path(directory) / "reference"
             source.write_text(upstream_reference())
