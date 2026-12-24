@@ -32,6 +32,7 @@ IMAGES_HARNESS = REPO_ROOT / "tests" / "dart" / "progress_images.dart"
 SOURCES = [
     REPO_ROOT / "src" / "sd_dart_wrapper.cpp",
     REPO_ROOT / "src" / "sd_dart_preview.cpp",
+    REPO_ROOT / "src" / "sd_dart_upscaler_progress.cpp",
     REPO_ROOT / "tests" / "native" / "progress_stress.cpp",
 ]
 INCLUDE_DIRS = [
@@ -40,7 +41,7 @@ INCLUDE_DIRS = [
 ]
 COMPILER = os.environ.get("CXX") or shutil.which("c++")
 DART = shutil.which("dart")
-DESIGNS = ("poll", "preview", "raw", "locked")
+DESIGNS = ("poll", "preview", "upscale", "raw", "locked")
 OWNERS = ("main", "background", "killed")
 REPORT_MS = 1500
 CONTROL_REPORT_MS = 10000
@@ -149,6 +150,13 @@ class ProgressStressTest(unittest.TestCase):
         for owner in OWNERS:
             with self.subTest(owner=owner):
                 outcomes = run_configuration(self.library, "preview", owner, allocating=2,
+                                             gap_us=LOSSLESS_GAP_US, runs=self.runs)
+                self.assertEqual({"clean": self.runs}, dict(outcomes))
+
+    def test_upscaler_polling_survives_concurrent_reporters_and_owner_shutdown(self) -> None:
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                outcomes = run_configuration(self.library, "upscale", owner, allocating=2,
                                              gap_us=LOSSLESS_GAP_US, runs=self.runs)
                 self.assertEqual({"clean": self.runs}, dict(outcomes))
 

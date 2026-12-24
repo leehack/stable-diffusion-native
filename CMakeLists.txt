@@ -135,6 +135,7 @@ sd_native_carry_patch(torch_zip_entry_lookup.patch src/model_io/torch_zip_io.cpp
 sd_native_carry_patch(fp8_metal_f16_load.patch src/model_manager.cpp)
 sd_native_carry_patch(loader_scratch_vm_allocate.patch src/model_loader.cpp)
 sd_native_carry_patch(ctx_prepare_components_v2.patch src/api/generation_program.cpp)
+sd_native_carry_patch(upscaler_wrapper_hooks_v1.patch src/api/upscaler.cpp)
 sd_native_carry_patch(ays_model_family.patch src/dgl/bindings/components.cpp)
 sd_native_carry_patch(intrinsic_tiny_decoder_policy.patch src/api/generation.cpp src/api/api.cpp)
 sd_native_carry_patch(lora_merge_fp8_refusal.patch src/dgl/models/model_runtime.cpp src/dgl/models/lora.h src/dgl/models/lora.cpp)
@@ -227,6 +228,7 @@ target_sources(stable-diffusion PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_internal.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_log.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_preview.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_upscaler_progress.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.h")
 

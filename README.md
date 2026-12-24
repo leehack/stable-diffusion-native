@@ -154,6 +154,36 @@ generation. The drop count includes skipped, invalid, and unread replaced
 frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
 can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
 
+### Image upscaling
+
+| Function | Behavior |
+| --- | --- |
+| `sd_dart_upscaler_create_v1` | Validates model metadata and registers an ESRGAN or PixelShuffle MoSR upscaler with exit teardown. |
+| `sd_dart_upscale_v1` | Runs RGB upscaling as guarded work. The caller frees the result with `sd_result_free()`. |
+| `sd_dart_upscaler_cancel_v1` | Requests cancellation of the current upscale. An idle handle ignores the request. |
+| `sd_dart_upscaler_info_v1` | Copies the upscaler's ID, native scale, and architecture (`esrgan` or `mosr`) from the registry. |
+| `sd_dart_upscaler_progress_read_v1` | Reads tile progress from a separate process-wide ring without locking. |
+
+Upstream reads weights on first use, so an unreadable payload may be reported by
+the first upscale. Read the failure with `sd_dart_last_error()`. Metal backend
+failures can invalidate overlapping image work because backend logs have no
+context ID. Free a failed handle with `sd_dart_exit_free()` and create a new one.
+Free the upscaler after its call returns. Cancellation and metadata queries may
+run concurrently with an upscale. Cancel matches the handle by address, so
+stop publishing that address to cancellers before freeing it. An untiled CPU
+pass has no in-graph cancel point and can outlast the 15 s wait, so keep tiles small.
+
+Metadata reflects the model selected by the latest upscale, even if compute
+fails. When no model can be identified, info returns the same ID with scale
+zero and an empty architecture. Read it again after each upscale.
+
+Poll tile progress by sequence and filter by the ID from
+`sd_dart_upscaler_info_v1`. As with sampling progress, the ring retains 4095
+reports and a zero-capacity read returns the newest sequence. The reader is
+safe as a Dart leaf call. Each tiled pass reports from zero through its tile
+total. An untiled pass emits no tile reports and completes its graph before
+observing cancellation. Cancellation also applies between repeated passes.
+
 ### Exit teardown
 
 ```c
@@ -242,7 +272,8 @@ What is guaranteed:
   directly follows a call. With nothing tracked and no call creating or
   freeing a tracked object or querying the devices, it returns at once.
   Otherwise the wait ends when the calls do, at the latest after 15 s while
-  `sd_dart_ctx_create_v2`, `sd_dart_generate_image_v2`, `sd_dart_gpu_device_count`
+  `sd_dart_ctx_create_v2`, `sd_dart_generate_image_v2`,
+  `sd_dart_upscaler_create_v1`, `sd_dart_upscale_v1`, `sd_dart_gpu_device_count`
   or `sd_dart_gpu_device_memory` is in flight and after 2 s for any other
   call, plus the same 250 ms, which a thread that has just left a call gets
   to finish the short calls that follow it.

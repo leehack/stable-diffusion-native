@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -35,6 +36,7 @@ struct Entry {
     bool control_net         = false;
     bool record_progress     = false;
     bool preview_registered = false;
+    sd_dart_upscaler_info_t upscaler_info{};
 };
 
 // A thread that just left a call in flight usually still makes short calls on
@@ -143,7 +145,8 @@ void arm() {
 }
 
 bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage,
-            bool control_net = false, bool record_progress = false) {
+            bool control_net = false, bool record_progress = false,
+            const sd_dart_upscaler_info_t& upscaler_info = {}) {
     if (object == nullptr || free_fn == nullptr ||
         stage < SD_DART_EXIT_STAGE_CONTEXT_USER || stage > SD_DART_EXIT_STAGE_RESOURCE) {
         return false;
@@ -154,7 +157,8 @@ bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int3
         if (!admit(registry, lock)) {
             return false;
         }
-        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++, false, control_net, record_progress};
+        registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++,
+                                    false, control_net, record_progress, false, upscaler_info};
     }
     arm();
     return true;
@@ -234,6 +238,14 @@ struct ErrorWindow {
 
 void free_context(void* object) {
     sd_ctx_free(static_cast<sd_ctx_t*>(object));
+}
+
+void free_upscaler(void* object) {
+    sd_upscaler_free(static_cast<sd_upscaler_t*>(object));
+}
+
+void cancel_upscaler(void* object) {
+    sd_dart_upscaler_cancel_impl(static_cast<sd_upscaler_t*>(object));
 }
 
 void cancel_context(void* object) {
@@ -347,6 +359,12 @@ void sd_dart_exit_set_wait_ms(int32_t wait_ms, int32_t work_wait_ms) {
     registry.wait_ms      = std::max(wait_ms, 0);
     registry.work_wait_ms = std::max(work_wait_ms, 0);
 }
+
+#ifdef SD_DART_EXIT_TEST
+bool sd_dart_exit_teardown_started_for_test() {
+    return state().torn_down.load();
+}
+#endif
 
 void sd_dart_exit_teardown(void) {
     Registry& registry = state();
@@ -626,4 +644,122 @@ void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     if (found != registry.objects.end() && found->second.cancel_fn == cancel_context) {
         sd_cancel_generation(sd_ctx, mode);
     }
+}
+
+sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upscaler_t** out) {
+    Call call(kObjectCall | kWorkCall);
+    if (out) *out = nullptr;
+    if (!call.counted) return SD_STATUS_BUSY;
+    sd_dart_log_enable();
+    ErrorWindow errors;
+    if (!out) {
+        sd_dart_log_load_rejected("upscaler_out is required");
+        return SD_STATUS_INVALID_ARGUMENT;
+    }
+    sd_dart_graph_split_install();
+    sd_upscaler_t* upscaler = nullptr;
+    const auto created = sd_upscaler_create(options, &upscaler);
+    if (created != SD_STATUS_OK) return record_upstream_failure(created);
+    std::unique_ptr<sd_upscaler_t, decltype(&sd_upscaler_free)> owned(upscaler, sd_upscaler_free);
+    try {
+        sd_dart_upscaler_info_t info{};
+        info.scale = sd_upscaler_get_scale(upscaler);
+        if (info.scale <= 0 ||
+            !sd_dart_upscaler_architecture_impl(upscaler, info.architecture, sizeof(info.architecture))) {
+            sd_dart_log_load_rejected("Cannot read upscaler architecture or scale.");
+            return SD_STATUS_LOAD_FAILED;
+        }
+        // Pass the ID by value so the recorder never has to follow a context
+        // pointer or acquire the registry lock.
+        static_assert(sizeof(uintptr_t) == sizeof(info.id), "upscaler IDs require 64-bit pointers");
+        static std::atomic<uintptr_t> next_id{1};
+        info.id = next_id.fetch_add(1, std::memory_order_relaxed);
+        const sd_progress_options_t progress{};
+        const auto registration = sd_upscaler_set_progress_callback(
+            upscaler, sd_dart_upscaler_progress_record, reinterpret_cast<void*>(info.id), &progress);
+        if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
+        if (!insert(upscaler, free_upscaler, cancel_upscaler, SD_DART_EXIT_STAGE_CONTEXT,
+                    false, false, info)) {
+            return SD_STATUS_BUSY;
+        }
+    } catch (const std::bad_alloc&) {
+        sd_dart_log_load_rejected("Cannot allocate upscaler metadata.");
+        return SD_STATUS_OUT_OF_MEMORY;
+    }
+    *out = owned.release();
+    return SD_STATUS_OK;
+}
+
+sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* options, sd_result_t** out) {
+    Call call(kWorkCall);
+    if (out) *out = nullptr;
+    if (!call.counted) return SD_STATUS_BUSY;
+    sd_dart_log_enable();
+    sd_dart_graph_split_install();
+    ErrorWindow errors;
+
+    Registry& registry = state();
+    sd_dart_upscaler_info_t info{};
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.objects.find(upscaler);
+        if (found == registry.objects.end() || found->second.upscaler_info.id == 0) {
+            sd_dart_log_load_rejected("Upscale requires an upscaler created by the native wrapper.");
+            return SD_STATUS_INVALID_ARGUMENT;
+        }
+        info.id = found->second.upscaler_info.id;
+        if (!out || found->second.backend_failed) {
+            found->second.upscaler_info = info;
+            if (!out) {
+                sd_dart_log_load_rejected("result_out is required");
+                return SD_STATUS_INVALID_ARGUMENT;
+            }
+            sd_dart_log_generation_failed();
+            return SD_STATUS_GENERATION_FAILED;
+        }
+    }
+
+    const uint64_t before = sd_dart_log_backend_failures();
+    sd_result_t* result = nullptr;
+    const auto status = sd_dart_upscale_impl(upscaler, options, &result,
+                                             &info.scale, info.architecture, sizeof(info.architecture));
+    const bool backend_failed = sd_dart_log_backend_failures() != before;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.objects.find(upscaler);
+        if (found != registry.objects.end() && found->second.upscaler_info.id == info.id) {
+            found->second.upscaler_info = info;
+            if (backend_failed) found->second.backend_failed = true;
+        }
+    }
+    if (backend_failed) {
+        sd_dart_log_generation_failed();
+        sd_result_free(result);
+        return SD_STATUS_GENERATION_FAILED;
+    }
+    if (status != SD_STATUS_OK) {
+        sd_result_free(result);
+        return record_upstream_failure(status);
+    }
+    *out = result;
+    return SD_STATUS_OK;
+}
+
+void sd_dart_upscaler_cancel_v1(sd_upscaler_t* upscaler) {
+    Registry& registry = state();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.objects.find(upscaler);
+    if (found != registry.objects.end() && found->second.upscaler_info.id != 0) {
+        cancel_upscaler(upscaler);
+    }
+}
+
+bool sd_dart_upscaler_info_v1(const sd_upscaler_t* upscaler, sd_dart_upscaler_info_t* out) {
+    if (!out) return false;
+    Registry& registry = state();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    const auto found = registry.objects.find(const_cast<sd_upscaler_t*>(upscaler));
+    if (found == registry.objects.end() || found->second.upscaler_info.id == 0) return false;
+    *out = found->second.upscaler_info;
+    return true;
 }

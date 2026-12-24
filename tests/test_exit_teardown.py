@@ -25,6 +25,7 @@ SOURCES = [
     REPO_ROOT / "src" / "sd_dart_exit.cpp",
     REPO_ROOT / "src" / "sd_dart_graph_split.cpp",
     REPO_ROOT / "src" / "sd_dart_log.cpp",
+    REPO_ROOT / "src" / "sd_dart_upscaler_progress.cpp",
     REPO_ROOT / "tests" / "native" / "exit_teardown_test.cpp",
 ]
 INCLUDE_DIRS = [
@@ -56,7 +57,8 @@ def compile_command(output: Path, sources: list[Path], *flags: str) -> list[str]
     includes = [f"-I{directory}" for directory in INCLUDE_DIRS]
     # dlsym() is in libdl before glibc 2.34.
     libraries = ["-ldl"] if sys.platform == "linux" else []
-    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread", "-DSD_DART_GPU_BACKEND=1", *flags,
+    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread", "-DSD_DART_GPU_BACKEND=1",
+            "-DSD_DART_EXIT_TEST", *flags,
             *includes, *map(str, sources), "-o", str(output), *libraries]
 
 

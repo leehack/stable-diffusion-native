@@ -122,6 +122,26 @@ STRESS_API long stress_report_progress(int milliseconds, int gap_microseconds) {
     return reports;
 }
 
+STRESS_API long stress_report_upscales(int milliseconds, int gap_microseconds) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    const auto report_tiles = [=](uintptr_t id) {
+        int completed = 0;
+        while (std::chrono::steady_clock::now() < end) {
+            const sd_generation_progress_t other{"preparing", "", "", -1, -1, nullptr};
+            sd_dart_upscaler_progress_record(&other, nullptr);
+            const sd_generation_progress_t tiles{"tiling", "", "tiles", completed,
+                                                  completed + static_cast<int>(id), nullptr};
+            sd_dart_upscaler_progress_record(&tiles, reinterpret_cast<void*>(id));
+            completed = (completed + 1) & 0x3fffffff;
+            sleep_microseconds(gap_microseconds);
+        }
+    };
+    std::thread other(report_tiles, 2);
+    report_tiles(1);
+    other.join();
+    return 0;
+}
+
 sd_tensor_type_t sd_tensor_type(const sd_tensor_t*) { return SD_TENSOR_U8; }
 size_t sd_tensor_rank(const sd_tensor_t*) { return 3; }
 int64_t sd_tensor_dim(const sd_tensor_t*, size_t axis) { return axis == 0 ? 3 : 1; }

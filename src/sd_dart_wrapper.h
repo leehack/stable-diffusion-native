@@ -81,10 +81,10 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // quick_exit() and _exit() run nothing. Apple automatic teardown and explicit
 // sd_dart_exit_teardown() on every platform are unchanged.
 //
-// Objects are tracked by sd_dart_ctx_create_v2(), before it returns, and by
-// sd_dart_exit_track().
+// Context and upscaler creation through the wrapper track objects before
+// returning. Native callers can also use sd_dart_exit_track().
 //
-// Teardown asks every tracked context to cancel its generation, waits a
+// Teardown asks tracked contexts and upscalers to cancel their work, waits a
 // bounded time for the calls in flight and then frees the tracked objects in
 // sd_dart_exit_stage order, latest tracked first within a stage. If a call is
 // still in flight when the wait ends, it frees nothing. With no call in
@@ -92,19 +92,20 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // time a thread gets for the short calls that follow a call in flight. It
 // does not wait at all when nothing is tracked and no call in flight is
 // creating or freeing a tracked object or querying the devices:
-// sd_dart_ctx_create_v2(), sd_dart_exit_free(), sd_dart_gpu_device_count() and
-// sd_dart_gpu_device_memory() are waited for whatever the registry holds.
+// sd_dart_ctx_create_v2(), sd_dart_upscaler_create_v1(), sd_dart_exit_free(),
+// sd_dart_gpu_device_count() and sd_dart_gpu_device_memory() are waited for
+// whatever the registry holds.
 //
-// A call in flight is the time a thread spends inside sd_dart_ctx_create_v2(),
-// sd_dart_generate_image_v2(), sd_dart_exit_free(), sd_dart_gpu_device_count()
-// or sd_dart_gpu_device_memory(), or between sd_dart_exit_call_begin() and
-// sd_dart_exit_call_end().
+// A call in flight is the time a thread spends inside one of those calls,
+// sd_dart_generate_image_v2() or sd_dart_upscale_v1(), or between
+// sd_dart_exit_call_begin() and sd_dart_exit_call_end().
 //
 // The wait ends when the calls do, and it has two bounds:
 // - 15 s while a load, a generation or a device query is in flight, that is
 //   sd_dart_ctx_create_v2(), sd_dart_generate_image_v2(),
-//   sd_dart_gpu_device_count() or sd_dart_gpu_device_memory(). The first
-//   device query initializes the device, as a load otherwise does; a later
+//   sd_dart_upscaler_create_v1(), sd_dart_upscale_v1(), sd_dart_gpu_device_count()
+//   or sd_dart_gpu_device_memory(). The first device query initializes the
+//   device, as a load otherwise does; a later
 //   one returns within microseconds. stable-diffusion.cpp
 //   reads a cancellation only between the phases of a generation: before a
 //   sampling step and before the decode of each image. A load, the text
@@ -306,6 +307,52 @@ SD_API int32_t sd_dart_preview_read(uint64_t request_id,
 // sd_dart_exit_free() or teardown already freed, or one from sd_ctx_create().
 // Never blocks, also after teardown.
 SD_API void sd_dart_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode);
+
+typedef struct {
+    uint64_t id;
+    int32_t scale;
+    char architecture[32];
+} sd_dart_upscaler_info_t;
+
+typedef struct {
+    uint64_t sequence;
+    uint64_t upscaler_id;
+    int32_t completed;
+    int32_t total;
+} sd_dart_upscaler_progress_t;
+
+// Validates model metadata and tracks the upscaler before returning. Weights
+// are read on first use. Free with sd_dart_exit_free(). Blocks after teardown.
+// Clears upscaler_out on failure. See sd_dart_last_error() for diagnostics.
+SD_API sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options,
+                                              sd_upscaler_t** upscaler_out);
+
+// Give this call exclusive use of the upscaler through return, except that
+// cancellation and info queries may overlap. Blocks after teardown. The
+// caller frees a successful result with sd_result_free(). On failure it clears
+// result_out. See sd_dart_last_error() for diagnostics. A backend failure
+// invalidates the upscaler; free it and create a new one.
+SD_API sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler,
+                                      const sd_upscale_opt_t* options,
+                                      sd_result_t** result_out);
+
+// Requests cancellation at tile or pass boundaries. Drop the handle from
+// cancellers before freeing it because cancellation matches by address.
+// An untiled CPU pass can outlast the 15 s teardown wait, so keep tiles small.
+SD_API void sd_dart_upscaler_cancel_v1(sd_upscaler_t* upscaler);
+
+// Copies cached metadata, including the stable ID for filtering progress.
+// Read again after each upscale. If it selected no identifiable model, scale
+// is zero and architecture is empty. False if untracked.
+SD_API bool sd_dart_upscaler_info_v1(const sd_upscaler_t* upscaler,
+                                     sd_dart_upscaler_info_t* out);
+
+// Separate from sampling progress. Poll by sequence and filter by upscaler
+// ID. Each tiled pass reports from zero through its total. Untiled passes
+// emit no reports. The reader is safe as a Dart leaf call.
+SD_API size_t sd_dart_upscaler_progress_read_v1(uint64_t after,
+                                                sd_dart_upscaler_progress_t* reports,
+                                                size_t capacity, uint64_t* latest);
 
 // GPU device memory
 //

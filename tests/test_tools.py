@@ -95,6 +95,11 @@ class ApiSymbolsTest(unittest.TestCase):
                 "sd_dart_preview_read",
                 "sd_dart_progress_enable",
                 "sd_dart_progress_read",
+                "sd_dart_upscale_v1",
+                "sd_dart_upscaler_cancel_v1",
+                "sd_dart_upscaler_create_v1",
+                "sd_dart_upscaler_info_v1",
+                "sd_dart_upscaler_progress_read_v1",
             ],
         )
 

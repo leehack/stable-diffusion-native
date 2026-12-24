@@ -11,6 +11,11 @@ void sd_dart_ctx_settings_impl(const sd_ctx_t* ctx, bool* max_vram, bool* auto_f
                                bool* params_backend, bool* backend);
 void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t* ctx);
 sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* ctx, bool* control_net_out);
+void sd_dart_upscaler_cancel_impl(sd_upscaler_t* upscaler);
+bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t* upscaler, char* out, size_t capacity);
+sd_status_t sd_dart_upscale_impl(sd_upscaler_t* upscaler, const sd_upscale_opt_t* options,
+                                sd_result_t** out, int32_t* scale, char* architecture, size_t capacity);
+void sd_dart_upscaler_progress_record(const sd_generation_progress_t* progress, void* data);
 bool sd_dart_progress_enabled();
 void sd_dart_progress_record_sampling(const sd_generation_progress_t* progress, void*);
 sd_status_t sd_dart_progress_restore(sd_ctx_t* ctx, bool record);
