@@ -218,13 +218,15 @@ jobs:
           path: windows-load-check/
           if-no-files-found: error
           retention-days: 7
-      - name: Check opaque runtime ABI and guarded context creation
+      - name: Check opaque runtime ABI and guarded image contexts
         if: runner.os != 'Windows' && matrix.smoke
         run: |
           python3 -m unittest discover -s tests -p test_runtime_api.py -v
           python3 -m unittest discover -s tests -p test_context_create_runtime.py -v
+          python3 -m unittest discover -s tests -p test_upscaler_wrapper.py -v
         env:
           SD_RUNTIME_API_TARGET: ${{ matrix.target }}
+          SD_UPSCALER_TEST_TARGET: ${{ matrix.target }}
           SD_REQUIRE_RUNTIME: "1"
       - name: Generate from FP8 weights
         # Metal needs a Mac: GitHub's macOS runners list no Metal device.
@@ -295,11 +297,12 @@ jobs:
         if: matrix.first == 'macos-arm64'
         shell: bash
         run: python tools/smoke_test.py macos-arm64 --expect-device CPU
-      - name: Check opaque runtime ABI and guarded context creation
+      - name: Check opaque runtime ABI and guarded image contexts
         if: matrix.first == 'macos-arm64'
         run: |
           python3 -m unittest discover -s tests -p test_runtime_api.py -v
           python3 -m unittest discover -s tests -p test_context_create_runtime.py -v
+          python3 -m unittest discover -s tests -p test_upscaler_wrapper.py -v
         env:
           SD_RUNTIME_API_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"

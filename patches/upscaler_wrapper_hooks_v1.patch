@@ -1,0 +1,39 @@
+diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
+--- a/src/api/upscaler.cpp
++++ b/src/api/upscaler.cpp
+@@ -1,4 +1,7 @@
+ #include "api/generation.h"
++
++#include <cstring>
+
+ #include "api/result.h"
++#include "core/ggml_runner.h"
+ #include "dgl/executor.h"
+@@ -15,6 +18,27 @@
+     explicit sd_upscaler(const sd_opt_t* options)
+         : context(options, sd::api::Upscaler) {}
+ };
++
++void sd_dart_upscaler_cancel_impl(sd_upscaler_t* upscaler) {
++    auto& context = upscaler->context;
++    std::lock_guard<std::recursive_mutex> lock(context.mutex);
++    if (!context.executing)
++        return;
++    context.cancellation.store(SD_CANCEL_ALL);
++    if (context.active_run)
++        context.active_run->set_cancelled(true);
++}
++
++bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t* upscaler, char* out, size_t capacity) {
++    if (!out || capacity == 0)
++        return false;
++    out[0] = '\0';
++    const auto name = upscaler->model->model->runner()->get_desc();
++    if (name.empty() || name.size() >= capacity)
++        return false;
++    std::memcpy(out, name.c_str(), name.size() + 1);
++    return true;
++}
+
+ namespace sd::api {
+     static std::string upscale_source(const OptConfig& config, int repeats) {

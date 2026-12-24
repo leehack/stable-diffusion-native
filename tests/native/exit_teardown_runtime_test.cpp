@@ -918,6 +918,72 @@ int test_log(const char* model, const char* backend) {
     return kNotChecked;
 }
 
+sd_upscaler_t* exit_upscaler = nullptr;
+bool upscaler_was_active = false;
+
+void check_upscaler_exit() {
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    sd_dart_upscaler_info_t info{};
+    CHECK(!sd_dart_upscaler_info_v1(exit_upscaler, &info));
+    if (kSeesFreedBlocks)
+        CHECK(is_freed(exit_upscaler));
+    if (upscaler_was_active) {
+        uint64_t latest = 0;
+        sd_dart_upscaler_progress_read_v1(0, nullptr, 0, &latest);
+        sd_dart_upscaler_progress_t report{};
+        CHECK(latest > 0 && sd_dart_upscaler_progress_read_v1(latest - 1, &report, 1, nullptr) == 1);
+        CHECK(report.completed < report.total);
+    }
+    std::puts("UPSCALE_EXIT_CLEAN");
+}
+
+int test_upscaler_exit(const char* model, const char* backend, bool active) {
+    upscaler_was_active = active;
+    CHECK(std::atexit(check_upscaler_exit) == 0);
+    const auto options = image_test::upscaler_options(model, backend, 32);
+    CHECK(sd_dart_upscaler_create_v1(options.get(), &exit_upscaler) == SD_STATUS_OK);
+    CHECK(sd_dart_exit_tracked_count() == 1);
+    if (!load_only) {
+        const auto warmup = image_test::upscale_options(16, 16);
+        sd_result_t* result = nullptr;
+        CHECK(sd_dart_upscale_v1(exit_upscaler, warmup.get(), &result) == SD_STATUS_OK);
+        sd_result_free(result);
+    }
+    if (!active) {
+        if (!kExitFrees) sd_dart_exit_free(exit_upscaler);
+        return 0;
+    }
+
+    const auto request = image_test::upscale_options(256, 256);
+    std::atomic<bool> finished{false};
+    sd_status_t status = SD_STATUS_OK;
+    std::thread worker([&] {
+        sd_result_t* out = nullptr;
+        status = sd_dart_upscale_v1(exit_upscaler, request.get(), &out);
+        finished = true;
+        sd_result_free(out);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (;;) {
+        sd_dart_upscaler_progress_t report{};
+        if (sd_dart_upscaler_progress_read_v1(0, &report, 1, nullptr) != 0) {
+            CHECK(report.completed == 0 && report.total > 1);
+            break;
+        }
+        CHECK(!finished && std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    CHECK(!finished);
+    if (kExitFrees) std::exit(0);
+
+    // Linux requires the host to join its worker before C exit.
+    sd_dart_upscaler_cancel_v1(exit_upscaler);
+    worker.join();
+    CHECK(status == SD_STATUS_CANCELLED);
+    sd_dart_exit_free(exit_upscaler);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -936,6 +1002,9 @@ int main(int argc, char** argv) {
         const char* backend = argv[3];
         image_size          = argc == 5 ? std::atoi(argv[4]) : image_size;
         load_only           = std::getenv("SD_EXIT_TEARDOWN_LOAD_ONLY") != nullptr;
+        if (scenario == "upscaler-idle" || scenario == "upscaler-active") {
+            return test_upscaler_exit(model, backend, scenario == "upscaler-active");
+        }
         if (scenario == "generate") {
             return test_generate(model, backend);
         }

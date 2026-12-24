@@ -201,6 +201,20 @@ class ExitWaitRuntimeTest(unittest.TestCase):
                  else f"exit code {result.returncode}")
         return ended, lines[-1][:200] if lines else ""
 
+    def test_upscaler_host_shutdown(self) -> None:
+        from test_upscaler_wrapper import esrgan_shapes, write_safetensors
+
+        model = Path(self.directory.name) / "esrgan.safetensors"
+        write_safetensors(model, esrgan_shapes())
+        for scenario in ("upscaler-idle", "upscaler-active"):
+            for attempt in range(RUNS):
+                with self.subTest(scenario=scenario, run=attempt):
+                    result = subprocess.run(
+                        [str(self.binary), scenario, str(model), "cpu"], capture_output=True,
+                        text=True, timeout=90, env={**os.environ, **SCENARIO_ENV})
+                    self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                    self.assertIn("UPSCALE_EXIT_CLEAN", result.stdout)
+
     def test_cooperative_dart_host_shutdown(self) -> None:
         if SANITIZER:
             self.skipTest("the Dart VM cannot load a sanitized runtime")
@@ -299,6 +313,22 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
         return subprocess.run(command + ([size] if size else []), capture_output=True, text=True,
                               timeout=600, errors="replace",
                               env={**os.environ, **SCENARIO_ENV, **load_only})
+
+    def test_frees_tracked_upscalers_at_exit(self) -> None:
+        from test_upscaler_wrapper import esrgan_shapes, write_safetensors
+
+        model = Path(self.directory.name) / "esrgan.safetensors"
+        write_safetensors(model, esrgan_shapes())
+        backends = ("MTL0", "cpu") if os.environ.get("SD_REQUIRE_METAL_GENERATION") else BACKENDS
+        for backend in backends:
+            for scenario in ("upscaler-idle", "upscaler-active"):
+                if scenario == "upscaler-active" and backend in self.load_only:
+                    continue
+                for attempt in range(RUNS):
+                    with self.subTest(backend=backend, scenario=scenario, run=attempt):
+                        result = self.run_scenario(scenario, backend, model)
+                        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                        self.assertIn("UPSCALE_EXIT_CLEAN", result.stdout)
 
     def test_guarded_generation_succeeds_on_healthy_backends(self) -> None:
         for backend in BACKENDS:

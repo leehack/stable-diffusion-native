@@ -73,6 +73,10 @@ struct sd_dgl_ctx_t {
     bool batched_cfg = false;
 };
 
+struct sd_upscaler {
+    int requests = 0;
+};
+
 struct sd_result {
     int count = 0;
 };
@@ -1414,6 +1418,63 @@ int test_device_query_idle() {
     return 0;
 }
 
+namespace {
+
+sd_status_t (*upscale_probe)(sd_upscaler_t*, sd_result_t**) = nullptr;
+void (*upscaler_creation_probe)(sd_upscaler_t*) = nullptr;
+
+}  // namespace
+
+int test_guarded_upscaler() {
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    sd_upscaler_opt_t params{};
+    sd_upscale_opt_t request{};
+    sd_upscaler_t* upscaler = nullptr;
+    upscaler_creation_probe = +[](sd_upscaler_t* constructing) {
+        std::thread cancel([=] { sd_dart_upscaler_cancel_v1(constructing); });
+        cancel.join();
+        CHECK(constructing->requests == 0);
+    };
+    CHECK(sd_dart_upscaler_create_v1(&params, &upscaler) == SD_STATUS_OK);
+    upscaler_creation_probe = nullptr;
+    CHECK(sd_dart_exit_tracked_count() == 1);
+
+    sd_result_t* result = nullptr;
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t**) {
+        upstream_log(SD_LOG_ERROR, "read tensor data failed");
+        return SD_STATUS_GENERATION_FAILED;
+    };
+    CHECK(sd_dart_upscale_v1(upscaler, &request, &result) == SD_STATUS_GENERATION_FAILED);
+    CHECK(result == nullptr && last_error() == "read tensor data failed");
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t** out) {
+        *out = new sd_result{1};
+        return SD_STATUS_OK;
+    };
+    CHECK(sd_dart_upscale_v1(upscaler, &request, &result) == SD_STATUS_OK);
+    CHECK(result && result->count == 1);
+    sd_result_free(result);
+
+    sd_dart_log_set_level(SD_LOG_ERROR + 1);
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t** out) {
+        upstream_log(SD_LOG_INFO, "ggml_metal_graph_compute: command buffer 0 failed with status 5");
+        *out = new sd_result{1};
+        return SD_STATUS_OK;
+    };
+    const int before = results_freed;
+    CHECK(sd_dart_upscale_v1(upscaler, &request, &result) == SD_STATUS_GENERATION_FAILED);
+    CHECK(result == nullptr && results_freed == before + 1);
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t**) -> sd_status_t {
+        CHECK(false);
+        return SD_STATUS_OK;
+    };
+    CHECK(sd_dart_upscale_v1(upscaler, &request, &result) == SD_STATUS_GENERATION_FAILED);
+    CHECK(result == nullptr && last_error().find("recreate") != std::string::npos);
+    sd_dart_exit_free(upscaler);
+    sd_dart_upscaler_cancel_v1(upscaler);
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    return 0;
+}
+
 // Backend failures invalidate the whole returned batch and its tracked
 // context, independently of logging level and retained diagnostic history.
 int test_generation_backend_failure() {
@@ -2113,6 +2174,41 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
     return ok ? SD_STATUS_OK : SD_STATUS_GENERATION_FAILED;
 }
 
+sd_status_t sd_upscaler_create(const sd_upscaler_opt_t*, sd_upscaler_t** out) {
+    *out = new sd_upscaler;
+    if (upscaler_creation_probe) upscaler_creation_probe(*out);
+    return SD_STATUS_OK;
+}
+
+void sd_upscaler_free(sd_upscaler_t* upscaler) {
+    delete upscaler;
+}
+
+int sd_upscaler_get_scale(const sd_upscaler_t*) {
+    return 4;
+}
+
+void sd_dart_upscaler_cancel_impl(sd_upscaler_t* upscaler) {
+    ++upscaler->requests;
+}
+
+bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t*, char* out, size_t capacity) {
+    CHECK(capacity >= sizeof("esrgan"));
+    std::memcpy(out, "esrgan", sizeof("esrgan"));
+    return true;
+}
+
+sd_status_t sd_upscaler_set_progress_callback(sd_upscaler_t*, sd_generation_progress_cb_t callback,
+                                              void* data, const sd_progress_options_t* options) {
+    CHECK(callback && data && options && !options->console_progress);
+    return SD_STATUS_OK;
+}
+
+sd_status_t sd_upscale(sd_upscaler_t* upscaler, const sd_upscale_opt_t*, sd_result_t** out) {
+    CHECK(upscale_probe);
+    return upscale_probe(upscaler, out);
+}
+
 void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     if (sd_ctx->hold_cancel_mutex) {
         sd_ctx->cancel_entered = true;
@@ -2270,6 +2366,7 @@ int main(int argc, char** argv) {
         {"device-query-idle", test_device_query_idle},
         {"last-error", test_last_error},
         {"generation-backend-failure", test_generation_backend_failure},
+        {"guarded-upscaler", test_guarded_upscaler},
         {"generation-without-images", test_generation_requires_output},
         {"log-at-exit", test_log_at_exit},
         {"batched-cfg", test_batched_cfg},

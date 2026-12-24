@@ -25,6 +25,7 @@ SOURCES = [
     REPO_ROOT / "src" / "sd_dart_exit.cpp",
     REPO_ROOT / "src" / "sd_dart_graph_split.cpp",
     REPO_ROOT / "src" / "sd_dart_log.cpp",
+    REPO_ROOT / "src" / "sd_dart_upscaler_progress.cpp",
     REPO_ROOT / "tests" / "native" / "exit_teardown_test.cpp",
 ]
 INCLUDE_DIRS = [

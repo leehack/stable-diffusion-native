@@ -154,6 +154,30 @@ generation. The drop count includes skipped, invalid, and unread replaced
 frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
 can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
 
+### Image upscaling
+
+| Function | Behavior |
+| --- | --- |
+| `sd_dart_upscaler_create_v1` | Validates model metadata and registers an ESRGAN or PixelShuffle MoSR upscaler with exit teardown. |
+| `sd_dart_upscale_v1` | Runs RGB upscaling as guarded work. The caller frees the result with `sd_result_free()`. |
+| `sd_dart_upscaler_cancel_v1` | Requests cancellation of the current upscale. An idle handle ignores the request. |
+| `sd_dart_upscaler_info_v1` | Copies the upscaler's ID, native scale, and architecture (`esrgan` or `mosr`) from the registry. |
+| `sd_dart_upscaler_progress_read_v1` | Reads tile progress from a separate process-wide ring without locking. |
+
+Upstream reads weights on first use, so an unreadable payload may be reported by
+the first upscale. Read the failure with `sd_dart_last_error()`. Metal backend
+failures can invalidate overlapping image work because backend logs have no
+context ID. Free a failed handle with `sd_dart_exit_free()` and create a new one.
+Free the upscaler after its call returns. Cancellation and metadata queries may
+run concurrently with an upscale.
+
+Poll tile progress by sequence and filter by the ID from
+`sd_dart_upscaler_info_v1`. As with sampling progress, the ring retains 4095
+reports and a zero-capacity read returns the newest sequence. The reader is
+safe as a Dart leaf call. Each tiled pass reports from zero through its tile
+total. An untiled pass emits no tile reports and completes its graph before
+observing cancellation. Cancellation also applies between repeated passes.
+
 ### Exit teardown
 
 ```c

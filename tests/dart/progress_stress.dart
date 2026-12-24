@@ -55,6 +55,17 @@ final class Progress extends Struct {
   external double time;
 }
 
+final class TileProgress extends Struct {
+  @Uint64()
+  external int sequence;
+  @Uint64()
+  external int upscalerId;
+  @Int32()
+  external int completed;
+  @Int32()
+  external int total;
+}
+
 final class Anchor implements Finalizable {}
 
 // Kept reachable: a NativeFinalizer that was collected does not run when its
@@ -77,8 +88,53 @@ void fail(int code, String message) {
   exit(code);
 }
 
+void consumeTileProgress(DynamicLibrary library) {
+  final read = library
+      .lookupFunction<
+        Size Function(Uint64, Pointer<TileProgress>, Size, Pointer<Uint64>),
+        int Function(int, Pointer<TileProgress>, int, Pointer<Uint64>)
+      >('sd_dart_upscaler_progress_read_v1', isLeaf: true);
+  final malloc = DynamicLibrary.process()
+      .lookupFunction<
+        Pointer<Void> Function(IntPtr),
+        Pointer<Void> Function(int)
+      >('malloc');
+  final reports = malloc(batchSize * sizeOf<TileProgress>())
+      .cast<TileProgress>();
+  final latest = malloc(sizeOf<Uint64>()).cast<Uint64>();
+  final previous = [-1, -1, -1];
+  var after = 0;
+  keptTimer = Timer.periodic(const Duration(milliseconds: 1), (_) {
+    for (var call = 0; call < 64; call++) {
+      final count = read(after, reports, batchSize, latest);
+      for (var i = 0; i < count; i++) {
+        final report = reports[i];
+        final id = report.upscalerId;
+        if (report.sequence != reports[0].sequence + i ||
+            report.sequence <= after ||
+            (id != 1 && id != 2) ||
+            report.completed <= previous[id] ||
+            report.total != report.completed + id) {
+          fail(4, 'invalid tile report ${report.sequence} from upscaler $id');
+        }
+        previous[id] = report.completed;
+      }
+      if (count > 0) {
+        progressMissed += reports[0].sequence - after - 1;
+        after = reports[count - 1].sequence;
+        if (previous[1] >= 0 && previous[2] >= 0) progressSeen += count;
+      }
+      if (after >= latest.value) break;
+    }
+  });
+}
+
 void consumeProgress(String libraryPath, String design, bool lossless) {
   final library = DynamicLibrary.open(libraryPath);
+  if (design == 'upscale') {
+    consumeTileProgress(library);
+    return;
+  }
   if (design == 'poll' || design == 'preview') {
     library.lookupFunction<Void Function(), void Function()>(
       'stress_enable_progress',
@@ -181,9 +237,11 @@ void worker((SendPort, String, int, int, String) arguments) {
   final (started, libraryPath, reportMs, gapUs, design) = arguments;
   final report = DynamicLibrary.open(libraryPath)
       .lookupFunction<Long Function(Int, Int), int Function(int, int)>(
-        design == 'preview'
-            ? 'stress_report_previews'
-            : 'stress_report_progress',
+        switch (design) {
+          'preview' => 'stress_report_previews',
+          'upscale' => 'stress_report_upscales',
+          _ => 'stress_report_progress',
+        },
       );
   started.send('reporting');
   report(reportMs, gapUs);
