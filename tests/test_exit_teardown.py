@@ -57,7 +57,8 @@ def compile_command(output: Path, sources: list[Path], *flags: str) -> list[str]
     includes = [f"-I{directory}" for directory in INCLUDE_DIRS]
     # dlsym() is in libdl before glibc 2.34.
     libraries = ["-ldl"] if sys.platform == "linux" else []
-    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread", "-DSD_DART_GPU_BACKEND=1", *flags,
+    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread", "-DSD_DART_GPU_BACKEND=1",
+            "-DSD_DART_EXIT_TEST", *flags,
             *includes, *map(str, sources), "-o", str(output), *libraries]
 
 

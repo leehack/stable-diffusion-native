@@ -336,13 +336,14 @@ SD_API sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler,
                                       const sd_upscale_opt_t* options,
                                       sd_result_t** result_out);
 
-// Requests cancellation of the current run. A running tile or untiled pass
-// finishes before cancellation is observed. Idle and untracked handles are
-// ignored.
+// Requests cancellation at tile or pass boundaries. Drop the handle from
+// cancellers before freeing it because cancellation matches by address.
+// An untiled CPU pass can outlast the 15 s teardown wait, so keep tiles small.
 SD_API void sd_dart_upscaler_cancel_v1(sd_upscaler_t* upscaler);
 
-// Copies cached metadata, including a nonzero ID for filtering progress and a
-// NUL-terminated architecture ("esrgan" or "mosr"). False if untracked.
+// Copies cached metadata, including the stable ID for filtering progress.
+// Read again after each upscale. If it selected no identifiable model, scale
+// is zero and architecture is empty. False if untracked.
 SD_API bool sd_dart_upscaler_info_v1(const sd_upscaler_t* upscaler,
                                      sd_dart_upscaler_info_t* out);
 

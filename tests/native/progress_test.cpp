@@ -265,6 +265,35 @@ void test_concurrent_reporters_lose_no_report() {
     }
 }
 
+int advance_upscaler_writer = 0;
+
+void report_upscaler_tile(int tile) {
+    const sd_generation_progress_t event{"tiling", "", "tiles", tile, tile + 1, nullptr};
+    sd_dart_upscaler_progress_record(&event, reinterpret_cast<void*>(uintptr_t{7}));
+}
+
+void test_upscaler_progress_retention() {
+    for (int tile = 1; tile <= 4100; ++tile)
+        report_upscaler_tile(tile);
+    std::vector<sd_dart_upscaler_progress_t> reports(4100);
+    uint64_t latest = 0;
+    const auto count = sd_dart_upscaler_progress_read_v1(0, reports.data(), reports.size(), &latest);
+    CHECK(count == 4095 && latest == 4100);
+    for (size_t i = 0; i < count; ++i) {
+        const auto& report = reports[i];
+        CHECK(report.sequence == 6 + i && report.upscaler_id == 7 &&
+              report.completed == static_cast<int>(report.sequence) &&
+              report.total == report.completed + 1);
+    }
+
+    // Advance the writer once the reader copied the oldest retained slot,
+    // before it checks whether that slot still belongs to the snapshot.
+    advance_upscaler_writer = 4101;
+    CHECK(sd_dart_upscaler_progress_read_v1(5, reports.data(), 1, &latest) == 1);
+    CHECK(latest == 4102);
+    CHECK(reports[0].sequence == 8 && reports[0].completed == 8);
+}
+
 int report_until_exit() {
     sd_dart_progress_enable();
     CHECK(sd_dart_progress_restore(nullptr, true) == SD_STATUS_OK);
@@ -292,6 +321,14 @@ int report_until_exit() {
 
 }  // namespace
 
+void sd_dart_upscaler_progress_before_recheck_for_test() {
+    if (advance_upscaler_writer != 0) {
+        report_upscaler_tile(advance_upscaler_writer);
+        report_upscaler_tile(advance_upscaler_writer + 1);
+        advance_upscaler_writer = 0;
+    }
+}
+
 sd_status_t sd_ctx_set_progress_callback(sd_ctx_t*, sd_generation_progress_cb_t callback, void*,
                                          const sd_progress_options_t* options) {
     CHECK(options && !options->console_progress && !options->preview.mode);
@@ -311,6 +348,7 @@ int main(int argc, char** argv) {
     test_a_reader_that_keeps_up_gets_every_report();
     test_readers_get_the_report_of_each_sequence();
     test_concurrent_reporters_lose_no_report();
+    test_upscaler_progress_retention();
     std::puts("progress tests passed");
     return 0;
 }

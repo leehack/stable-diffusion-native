@@ -120,6 +120,8 @@ bool generate_discarding_result(sd_ctx_t* context, const sd_img_gen_opt_t* optio
     return status == SD_STATUS_OK;
 }
 
+bool sd_dart_exit_teardown_started_for_test();
+
 namespace {
 
 std::mutex log_mutex;
@@ -1422,8 +1424,56 @@ namespace {
 
 sd_status_t (*upscale_probe)(sd_upscaler_t*, sd_result_t**) = nullptr;
 void (*upscaler_creation_probe)(sd_upscaler_t*) = nullptr;
+std::atomic<bool> upscaler_entered{false};
+std::atomic<bool> upscaler_freed{false};
+
+void hold_upscaler_for_teardown() {
+    upscaler_entered = true;
+    while (!sd_dart_exit_teardown_started_for_test()) std::this_thread::yield();
+}
+
+void verify_upscaler_work_bound() {
+    while (!upscaler_entered) std::this_thread::yield();
+    sd_dart_exit_teardown();
+    CHECK(upscaler_freed);
+    CHECK(sd_dart_exit_tracked_count() == 0);
+}
 
 }  // namespace
+
+int test_upscaler_create_in_flight() {
+    sd_dart_exit_set_wait_ms(0, 30000);
+    upscaler_creation_probe = +[](sd_upscaler_t*) { hold_upscaler_for_teardown(); };
+    std::thread([] {
+        sd_upscaler_opt_t params{};
+        sd_upscaler_t* upscaler = nullptr;
+        sd_dart_upscaler_create_v1(&params, &upscaler);
+    }).detach();
+
+    // The create has started but has no registered handle yet.
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    verify_upscaler_work_bound();
+    return 0;
+}
+
+int test_upscale_in_flight() {
+    sd_dart_exit_set_wait_ms(0, 30000);
+    sd_upscaler_opt_t params{};
+    sd_upscaler_t* upscaler = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(&params, &upscaler) == SD_STATUS_OK);
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t**) {
+        hold_upscaler_for_teardown();
+        return SD_STATUS_CANCELLED;
+    };
+    std::thread([upscaler] {
+        sd_upscale_opt_t request{};
+        sd_result_t* result = nullptr;
+        sd_dart_upscale_v1(upscaler, &request, &result);
+    }).detach();
+
+    verify_upscaler_work_bound();
+    return 0;
+}
 
 int test_guarded_upscaler() {
     CHECK(sd_dart_exit_tracked_count() == 0);
@@ -2182,6 +2232,7 @@ sd_status_t sd_upscaler_create(const sd_upscaler_opt_t*, sd_upscaler_t** out) {
 
 void sd_upscaler_free(sd_upscaler_t* upscaler) {
     delete upscaler;
+    upscaler_freed = true;
 }
 
 int sd_upscaler_get_scale(const sd_upscaler_t*) {
@@ -2204,7 +2255,8 @@ sd_status_t sd_upscaler_set_progress_callback(sd_upscaler_t*, sd_generation_prog
     return SD_STATUS_OK;
 }
 
-sd_status_t sd_upscale(sd_upscaler_t* upscaler, const sd_upscale_opt_t*, sd_result_t** out) {
+sd_status_t sd_dart_upscale_impl(sd_upscaler_t* upscaler, const sd_upscale_opt_t*, sd_result_t** out,
+                                int32_t*, char*, size_t) {
     CHECK(upscale_probe);
     return upscale_probe(upscaler, out);
 }
@@ -2367,6 +2419,8 @@ int main(int argc, char** argv) {
         {"last-error", test_last_error},
         {"generation-backend-failure", test_generation_backend_failure},
         {"guarded-upscaler", test_guarded_upscaler},
+        {"upscaler-create-in-flight", test_upscaler_create_in_flight},
+        {"upscale-in-flight", test_upscale_in_flight},
         {"generation-without-images", test_generation_requires_output},
         {"log-at-exit", test_log_at_exit},
         {"batched-cfg", test_batched_cfg},

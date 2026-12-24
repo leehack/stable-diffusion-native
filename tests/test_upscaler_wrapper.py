@@ -36,7 +36,7 @@ def esrgan_shapes():
     return shapes
 
 
-def mosr_shapes():
+def mosr_shapes(scale=2):
     shapes = {}
     convolutions(shapes, "gblocks.0", 3, 4)
     shapes.update({"gblocks.1.norm.weight": (4,), "gblocks.1.norm.bias": (4,)})
@@ -49,7 +49,7 @@ def mosr_shapes():
     convolutions(shapes, "shortcut.block.0", 3, 4)
     convolutions(shapes, "shortcut.block.2", 4, 4)
     convolutions(shapes, "shortcut.conv11", 3, 4, 1)
-    convolutions(shapes, "upsampler.0", 4, 12)
+    convolutions(shapes, "upsampler.0", 4, 3 * scale * scale)
     return shapes
 
 
@@ -130,6 +130,23 @@ class UpscalerWrapperTest(unittest.TestCase):
 
     def test_pixelshuffle_mosr(self):
         self.run_scenario("exercise", self.mosr, "mosr", "2")
+
+    def test_reports_model_selected_after_replacement(self):
+        for scale, cancel in ((1, False), (2, False), (2, True)):
+            with self.subTest(scale=scale, cancel=cancel):
+                model = self.root / "mutable.safetensors"
+                replacement = self.root / "replacement.safetensors"
+                invalid = self.root / "invalid.safetensors"
+                recovery = self.root / "recovery.safetensors"
+                write_safetensors(model, esrgan_shapes())
+                write_safetensors(replacement, mosr_shapes(scale))
+                invalid.write_bytes(b"invalid")
+                write_safetensors(recovery, esrgan_shapes())
+                self.run_scenario("refresh", model, str(replacement), str(invalid), str(recovery),
+                                  str(scale), str(int(cancel)))
+
+    def test_ids_are_unique_across_live_and_reopened_handles(self):
+        self.run_scenario("unique-ids", self.esrgan)
 
     def test_rejects_models_without_supported_architecture(self):
         gps = self.root / "mosr-gps.safetensors"

@@ -15,6 +15,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SOURCES = [
     REPO_ROOT / "src" / "sd_dart_wrapper.cpp",
+    REPO_ROOT / "src" / "sd_dart_upscaler_progress.cpp",
     REPO_ROOT / "tests" / "native" / "progress_test.cpp",
 ]
 INCLUDE_DIRS = [
@@ -27,7 +28,8 @@ THREAD_SANITIZER = "-fsanitize=thread"
 
 def compile_command(output: Path, sources: list[Path], *flags: str) -> list[str]:
     includes = [f"-I{directory}" for directory in INCLUDE_DIRS]
-    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread", *flags, *includes,
+    return [COMPILER, "-std=c++17", "-O1", "-g", "-pthread",
+            "-DSD_DART_UPSCALER_PROGRESS_TEST", *flags, *includes,
             *map(str, sources), "-o", str(output)]
 
 

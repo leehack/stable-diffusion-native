@@ -169,7 +169,13 @@ the first upscale. Read the failure with `sd_dart_last_error()`. Metal backend
 failures can invalidate overlapping image work because backend logs have no
 context ID. Free a failed handle with `sd_dart_exit_free()` and create a new one.
 Free the upscaler after its call returns. Cancellation and metadata queries may
-run concurrently with an upscale.
+run concurrently with an upscale. Cancel matches the handle by address, so
+stop publishing that address to cancellers before freeing it. An untiled CPU
+pass has no in-graph cancel point and can outlast the 15 s wait, so keep tiles small.
+
+Metadata reflects the model selected by the latest upscale, even if compute
+fails. When no model can be identified, info returns the same ID with scale
+zero and an empty architecture. Read it again after each upscale.
 
 Poll tile progress by sequence and filter by the ID from
 `sd_dart_upscaler_info_v1`. As with sampling progress, the ring retains 4095
@@ -266,7 +272,8 @@ What is guaranteed:
   directly follows a call. With nothing tracked and no call creating or
   freeing a tracked object or querying the devices, it returns at once.
   Otherwise the wait ends when the calls do, at the latest after 15 s while
-  `sd_dart_ctx_create_v2`, `sd_dart_generate_image_v2`, `sd_dart_gpu_device_count`
+  `sd_dart_ctx_create_v2`, `sd_dart_generate_image_v2`,
+  `sd_dart_upscaler_create_v1`, `sd_dart_upscale_v1`, `sd_dart_gpu_device_count`
   or `sd_dart_gpu_device_memory` is in flight and after 2 s for any other
   call, plus the same 250 ms, which a thread that has just left a call gets
   to finish the short calls that follow it.

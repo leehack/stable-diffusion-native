@@ -6,6 +6,10 @@
 #include <thread>
 #include <type_traits>
 
+#ifdef SD_DART_UPSCALER_PROGRESS_TEST
+void sd_dart_upscaler_progress_before_recheck_for_test();
+#endif
+
 namespace {
 
 // A power of two. Report n lives in reports[n % kSlots] until report
@@ -79,6 +83,9 @@ size_t sd_dart_upscaler_progress_read_v1(uint64_t after,
         copy.upscaler_id         = report.upscaler_id.load();
         copy.completed           = report.completed.load();
         copy.total               = report.total.load();
+#ifdef SD_DART_UPSCALER_PROGRESS_TEST
+        sd_dart_upscaler_progress_before_recheck_for_test();
+#endif
         newest                   = recorder.sequence.load();
         if (newest - next >= kKept) {
             // The slot may have been rewritten during the copy. Reports

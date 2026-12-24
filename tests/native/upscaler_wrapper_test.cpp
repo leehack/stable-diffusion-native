@@ -193,6 +193,66 @@ void cancellation_boundaries(const char* model, const char* backend) {
     CHECK(out == nullptr && repeats.passes == 1 && repeats.finished == 1);
 }
 
+void refresh(const char* model, const char* backend, const char* replacement, const char* invalid,
+             const char* recovery, int scale, bool cancel) {
+    auto handle = create(model, backend, 16);
+    sd_dart_upscaler_info_t info{};
+    CHECK(sd_dart_upscaler_info_v1(handle.get(), &info));
+    const uint64_t id = info.id;
+    CHECK(id != 0 && info.scale == 1 && std::strcmp(info.architecture, "esrgan") == 0);
+    const auto request = image_test::upscale_options(9, 7);
+    upscale(handle.get(), request.get(), 9, 7);
+
+    CHECK(std::rename(replacement, model) == 0);
+    sd_result_t* result = nullptr;
+    if (cancel) {
+        sd_set_backend_eval_callback(+[](ggml_tensor*, bool ask, void* data) {
+            if (ask) sd_dart_upscaler_cancel_v1(static_cast<sd_upscaler_t*>(data));
+            return false;
+        }, handle.get());
+        const auto status = sd_dart_upscale_v1(handle.get(), request.get(), &result);
+        sd_set_backend_eval_callback(nullptr, nullptr);
+        CHECK(status == SD_STATUS_CANCELLED && result == nullptr);
+    } else {
+        upscale(handle.get(), request.get(), 9 * scale, 7 * scale);
+    }
+    CHECK(sd_dart_upscaler_info_v1(handle.get(), &info));
+    CHECK(info.id == id && info.scale == scale && std::strcmp(info.architecture, "mosr") == 0);
+    upscale(handle.get(), request.get(), 9 * scale, 7 * scale);
+
+    CHECK(std::rename(invalid, model) == 0);
+    CHECK(sd_dart_upscale_v1(handle.get(), request.get(), &result) == SD_STATUS_LOAD_FAILED);
+    char error[2048]{};
+    CHECK(result == nullptr && sd_dart_last_error(error, sizeof(error)) > 0);
+    CHECK(sd_dart_upscaler_info_v1(handle.get(), &info));
+    CHECK(info.id == id && info.scale == 0 && info.architecture[0] == '\0');
+
+    CHECK(std::rename(recovery, model) == 0);
+    upscale(handle.get(), request.get(), 9, 7);
+    CHECK(sd_dart_upscaler_info_v1(handle.get(), &info));
+    CHECK(info.id == id && info.scale == 1 && std::strcmp(info.architecture, "esrgan") == 0);
+}
+
+void unique_ids(const char* model, const char* backend) {
+    auto first = create(model, backend, 16);
+    auto second = create(model, backend, 16);
+    sd_dart_upscaler_info_t first_info{}, second_info{}, reopened_info{};
+    CHECK(sd_dart_upscaler_info_v1(first.get(), &first_info));
+    CHECK(sd_dart_upscaler_info_v1(second.get(), &second_info));
+    CHECK(first_info.id > 0 && second_info.id > first_info.id);
+    first.reset();
+    auto reopened = create(model, backend, 16);
+    CHECK(sd_dart_upscaler_info_v1(reopened.get(), &reopened_info));
+    CHECK(reopened_info.id > second_info.id);
+    auto after = latest_tile();
+    const auto request = image_test::upscale_options(28, 21);
+    upscale(second.get(), request.get(), 28, 21);
+    check_tiles(after, second_info.id, 1);
+    after = latest_tile();
+    upscale(reopened.get(), request.get(), 28, 21);
+    check_tiles(after, reopened_info.id, 1);
+}
+
 void reject(const char* model, const char* backend, bool may_fail_on_upscale) {
     const auto options = image_test::upscaler_options(model, backend, 16);
     sd_upscaler_t* out = nullptr;
@@ -229,6 +289,11 @@ int main(int argc, char** argv) {
         exercise(model, backend, argv[4], std::atoi(argv[5]));
     } else if (scenario == "boundaries") {
         cancellation_boundaries(model, backend);
+    } else if (scenario == "refresh") {
+        CHECK(argc == 9);
+        refresh(model, backend, argv[4], argv[5], argv[6], std::atoi(argv[7]), std::atoi(argv[8]) != 0);
+    } else if (scenario == "unique-ids") {
+        unique_ids(model, backend);
     } else if (scenario == "reject" || scenario == "truncated") {
         reject(model, backend, scenario == "truncated");
     } else if (scenario == "rgb") {

@@ -1,15 +1,17 @@
 diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
 --- a/src/api/upscaler.cpp
 +++ b/src/api/upscaler.cpp
-@@ -1,4 +1,7 @@
+@@ -1,6 +1,9 @@
  #include "api/generation.h"
-+
-+#include <cstring>
 
++#include <cstring>
++
  #include "api/result.h"
 +#include "core/ggml_runner.h"
  #include "dgl/executor.h"
-@@ -15,6 +18,27 @@
+ #include "dgl/models/upscaler.h"
+ #include "dgl/run_plan.h"
+@@ -15,6 +18,31 @@
      explicit sd_upscaler(const sd_opt_t* options)
          : context(options, sd::api::Upscaler) {}
  };
@@ -24,16 +26,57 @@ diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
 +        context.active_run->set_cancelled(true);
 +}
 +
-+bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t* upscaler, char* out, size_t capacity) {
++static bool copy_architecture(const sd::dgl::models::ImageUpscaler& model, char* out, size_t capacity) {
 +    if (!out || capacity == 0)
 +        return false;
 +    out[0] = '\0';
-+    const auto name = upscaler->model->model->runner()->get_desc();
++    const auto name = model.model->runner()->get_desc();
 +    if (name.empty() || name.size() >= capacity)
 +        return false;
 +    std::memcpy(out, name.c_str(), name.size() + 1);
 +    return true;
 +}
++
++bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t* upscaler, char* out, size_t capacity) {
++    return copy_architecture(*upscaler->model, out, capacity);
++}
 
  namespace sd::api {
      static std::string upscale_source(const OptConfig& config, int repeats) {
+@@ -131,3 +159,36 @@
+     },
+                          SD_STATUS_GENERATION_FAILED);
+ }
++
++sd_status_t sd_dart_upscale_impl(sd_upscaler_t* upscaler, const sd_upscale_opt_t* options,
++                                sd_result_t** out, int32_t* scale, char* architecture, size_t capacity) {
++    auto& context = upscaler->context;
++    auto& execution = context.execution;
++    uint64_t before;
++    {
++        std::lock_guard<std::recursive_mutex> lock(context.mutex);
++        before = execution.resource_epoch;
++    }
++    const auto status = sd_upscale(upscaler, options, out);
++    try {
++        std::lock_guard<std::recursive_mutex> lock(context.mutex);
++        if (context.executing || execution.resource_epoch == before)
++            return status;
++        // The upscale program loads one resource. A matching epoch identifies
++        // the model selected by this run, even when compute later failed.
++        for (const auto& [key, resource] : execution.resources) {
++            if (resource.last_use != execution.resource_epoch ||
++                resource.value.type().kind != sd::dgl::Kind::Upscaler)
++                continue;
++            if (auto value = resource.value.lock()) {
++                const auto model = value->as<sd::dgl::models::ImageUpscaler>();
++                if (model->get_scale() > 0 && copy_architecture(*model, architecture, capacity))
++                    *scale = model->get_scale();
++            }
++            break;
++        }
++    } catch (const std::bad_alloc&) {
++        // Metadata is advisory. Leave it unknown without masking the run status.
++    }
++    return status;
++}

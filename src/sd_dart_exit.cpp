@@ -360,6 +360,12 @@ void sd_dart_exit_set_wait_ms(int32_t wait_ms, int32_t work_wait_ms) {
     registry.work_wait_ms = std::max(work_wait_ms, 0);
 }
 
+#ifdef SD_DART_EXIT_TEST
+bool sd_dart_exit_teardown_started_for_test() {
+    return state().torn_down.load();
+}
+#endif
+
 void sd_dart_exit_teardown(void) {
     Registry& registry = state();
     std::vector<std::pair<void*, Entry>> objects;
@@ -691,12 +697,9 @@ sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* 
     sd_dart_log_enable();
     sd_dart_graph_split_install();
     ErrorWindow errors;
-    if (!out) {
-        sd_dart_log_load_rejected("result_out is required");
-        return SD_STATUS_INVALID_ARGUMENT;
-    }
 
     Registry& registry = state();
+    sd_dart_upscaler_info_t info{};
     {
         std::lock_guard<std::mutex> lock(registry.mutex);
         const auto found = registry.objects.find(upscaler);
@@ -704,7 +707,13 @@ sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* 
             sd_dart_log_load_rejected("Upscale requires an upscaler created by the native wrapper.");
             return SD_STATUS_INVALID_ARGUMENT;
         }
-        if (found->second.backend_failed) {
+        info.id = found->second.upscaler_info.id;
+        if (!out || found->second.backend_failed) {
+            found->second.upscaler_info = info;
+            if (!out) {
+                sd_dart_log_load_rejected("result_out is required");
+                return SD_STATUS_INVALID_ARGUMENT;
+            }
             sd_dart_log_generation_failed();
             return SD_STATUS_GENERATION_FAILED;
         }
@@ -712,13 +721,18 @@ sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* 
 
     const uint64_t before = sd_dart_log_backend_failures();
     sd_result_t* result = nullptr;
-    const auto status = sd_upscale(upscaler, options, &result);
-    if (sd_dart_log_backend_failures() != before) {
-        {
-            std::lock_guard<std::mutex> lock(registry.mutex);
-            const auto found = registry.objects.find(upscaler);
-            if (found != registry.objects.end()) found->second.backend_failed = true;
+    const auto status = sd_dart_upscale_impl(upscaler, options, &result,
+                                             &info.scale, info.architecture, sizeof(info.architecture));
+    const bool backend_failed = sd_dart_log_backend_failures() != before;
+    {
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        const auto found = registry.objects.find(upscaler);
+        if (found != registry.objects.end() && found->second.upscaler_info.id == info.id) {
+            found->second.upscaler_info = info;
+            if (backend_failed) found->second.backend_failed = true;
         }
+    }
+    if (backend_failed) {
         sd_dart_log_generation_failed();
         sd_result_free(result);
         return SD_STATUS_GENERATION_FAILED;
