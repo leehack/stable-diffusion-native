@@ -30,6 +30,7 @@ reports.
 | `upscaler_wrapper_hooks_v1.patch` | `src/api/upscaler.cpp` | Give the guarded wrapper cooperative upscaler cancellation and metadata for the model selected by each run. Retire when upstream's C API provides both. [Consumer #1069](https://github.com/leehack/llamadart/issues/1069). | `tests/test_upscaler_wrapper.py`, `tests/test_exit_teardown_runtime.py` |
 | `ays_model_family.patch` | `src/dgl/bindings/components.cpp` | Return `SD_STATUS_UNSUPPORTED` before sampling when AYS has no reference schedule for the active model, including after checkpoint refresh. [Owner #83](https://github.com/leehack/stable-diffusion-native/issues/83) tracks retirement pending the owner's upstream report. | `tests/test_ays_scheduler_runtime.py` |
 | `sdxl_diffusers_text_encoder_names.patch` | `src/name_conversion.cpp` | Normalize `te.1.`, `te.2.` and `text_encoder.2.` for the second SDXL text encoder. The overlapping `text_encoder.` and `text_encoder.2.` fallback prefixes depend on unordered map iteration order, which differs between standard libraries. Backport of Reza Mokhtari's [upstream #2681](https://github.com/leejet/stable-diffusion.cpp/pull/2681) (`a23ce379`); retire when the pin includes that commit. | `tests/test_sdxl_diffusers_names.py` |
+| `sdxl_openclip_text_projection.patch` | `src/{model_loader.cpp,model_loader_files.cpp,convert.cpp}` | Transpose OpenCLIP text projection weights for canonical loads and exports. [Owner #90](https://github.com/leehack/stable-diffusion-native/issues/90) tracks retirement pending the owner's upstream report. | `tests/test_sdxl_text_projection_runtime.py` |
 | `compvis_timestep_clamp.patch` | `src/runtime/denoiser.hpp` | Clamp the timestep to the sigma table bounds before taking floor and ceiling indices. Backport of crschm's [upstream #2705](https://github.com/leejet/stable-diffusion.cpp/pull/2705) (`d38b39e9`); retire when the pin includes that commit. | `tests/test_compvis_timestep_clamp.py` |
 | `gguf_tensor_info_bounds.patch` | `src/model_io/gguf_reader_ext.h`, `src/model_io/gguf_io.cpp` | Reject a GGUF tensor whose name length or dimension count exceeds the bytes left in the file before allocating for it. Without this a 32-byte file can allocate gigabytes. `gguf_io.cpp` changes only its include: a bare name finds the unpatched header beside it. [Owner #88](https://github.com/leehack/stable-diffusion-native/issues/88) tracks retirement pending the owner's upstream report. | `tests/test_gguf_tensor_info_bounds.py`, `tests/test_context_create_runtime.py` |
 | `loader_scratch_vm_allocate.patch` | `src/model_loader.cpp` | On iOS 18 the loader's per-thread read, convert and zip scratch vectors and `convert_tensor`'s buffer leave about 240 MiB in libmalloc's cache after an unload, which still counts toward the jetsam limit ([llamadart #2004](https://github.com/leehack/llamadart/issues/2004)). On Apple they come from `vm_allocate`/`vm_deallocate`; other platforms keep `std::vector`. **Patch-specific maintainer exception:** no upstream report is filed; [owner #45](https://github.com/leehack/stable-diffusion-native/issues/45) tracks retirement until one is authorized. Retire when upstream's loader no longer takes tensor-sized scratch from the heap on Apple. | `tests/test_loader_scratch_runtime.py` |
@@ -38,6 +39,14 @@ reports.
 
 Patches touching the same source compose in declaration order. Each next
 patch applies to the preceding build-tree copy; the submodule stays pristine.
+
+Single-file SDXL checkpoints with OpenCLIP projection weights now generate
+different images for the same seed. The loader uses the original key to
+distinguish OpenCLIP from linear layouts. Older GGUF conversions that stored
+OpenCLIP values under the canonical `*.transformer.text_model.text_projection`
+name must be regenerated from a source with the original key. The canonical
+name alone is ambiguous, so the loader assumes linear layout and logs that
+assumption at verbose level.
 
 ## Master-1236 candidate selection
 

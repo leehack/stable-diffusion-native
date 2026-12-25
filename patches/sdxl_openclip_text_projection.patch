@@ -1,0 +1,343 @@
+diff --git a/src/model_loader_files.cpp b/src/model_loader_files.cpp
+--- a/src/model_loader_files.cpp
++++ b/src/model_loader_files.cpp
+@@ -71,6 +71,22 @@
+     return result;
+ }
+ 
++bool sd_is_openclip_projection(const TensorStorage& source, const std::string& normalized_name, SDVersion version) {
++    return sd_version_is_sdxl(version) && source.n_dims == 2 &&
++           (source.name == "model.text_projection" || ends_with(source.name, ".model.text_projection")) &&
++           ends_with(normalized_name, ".transformer.text_model.text_projection");
++}
++
++static TensorStorage normalize_projection(TensorStorage tensor, const std::string& name, SDVersion version) {
++    if (sd_is_openclip_projection(tensor, name, version)) {
++        std::swap(tensor.ne[0], tensor.ne[1]);
++    } else if (name == tensor.name && ends_with(name, ".transformer.text_model.text_projection")) {
++        LOG_VERBOSE("text projection '%s' has a converted name, assuming linear layout", name.c_str());
++    }
++    tensor.name = name;
++    return tensor;
++}
++
+ void ModelLoader::rebuild_catalog() {
+     tensor_storage_map.clear();
+     metadata_.clear();
+@@ -93,9 +109,8 @@
+             if (file.scope != FileScope::Catalog)
+                 continue;
+             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
+-                TensorStorage tensor            = std::move(entry.second);
+-                tensor.name                     = convert_tensor_name(tensor.name, version);
+-                tensor_storage_map[tensor.name] = std::move(tensor);
++                const auto name = convert_tensor_name(entry.first, version);
++                tensor_storage_map[name] = normalize_projection(std::move(entry.second), name, version);
+             }
+         }
+         for (const auto& file : files_) {
+@@ -113,14 +128,14 @@
+                 auto target = tensor_storage_map.find(name);
+                 if (target == tensor_storage_map.end())
+                     continue;
++                auto replacement = normalize_projection(*tensor, name, version);
+                 const auto& base = target->second;
+-                if (tensor->logical_ne0() != base.logical_ne0() ||
+-                    !std::equal(tensor->ne + 1, tensor->ne + SD_MAX_DIMS, base.ne + 1)) {
++                if (replacement.logical_ne0() != base.logical_ne0() ||
++                    !std::equal(replacement.ne + 1, replacement.ne + SD_MAX_DIMS, base.ne + 1)) {
+                     throw std::runtime_error("weight override '" + file.path + "' has an incompatible shape for '" + name + "'");
+                 }
+-                target->second      = *tensor;
+-                target->second.name = name;
+-                matched             = true;
++                target->second = std::move(replacement);
++                matched        = true;
+                 if (!ends_with(name, ".weight"))
+                     continue;
+                 if (tensor->is_int8_tensorwise && !replacements.count(name + "_scale")) {
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -215,6 +215,71 @@
+             ggml_quantize_chunk(dst_type, (float*)src_data_f32, dst, 0, nrows, n_per_row, im);
+         }
+     }
++}
++
++void sd_convert_transposed_projection(void* src, ggml_type src_type, void* dst, ggml_type dst_type,
++                                      int rows, int cols, std::vector<float> imatrix) {
++    const auto transpose = [rows, cols](const void* in, void* out, size_t element_size) {
++        const auto* source = static_cast<const uint8_t*>(in);
++        auto* target = static_cast<uint8_t*>(out);
++        for (int col = 0; col < cols; ++col) {
++            for (int row = 0; row < rows; ++row) {
++                memcpy(target + (size_t(col) * rows + row) * element_size,
++                       source + (size_t(row) * cols + col) * element_size, element_size);
++            }
++        }
++    };
++    if (src_type == dst_type && ggml_blck_size(src_type) == 1) {
++        transpose(src, dst, ggml_type_size(src_type));
++        return;
++    }
++
++    const size_t float_bytes = size_t(rows) * cols * sizeof(float);
++    TensorScratch source_f32;
++    if (src_type != GGML_TYPE_F32) {
++        source_f32.resize(float_bytes);
++        convert_tensor(src, src_type, source_f32.data(), GGML_TYPE_F32, rows, cols);
++        src = source_f32.data();
++    }
++    if (dst_type == GGML_TYPE_F32) {
++        transpose(src, dst, sizeof(float));
++        return;
++    }
++
++    TensorScratch transposed_f32;
++    transposed_f32.resize(float_bytes);
++    transpose(src, transposed_f32.data(), sizeof(float));
++    convert_tensor(transposed_f32.data(), GGML_TYPE_F32, dst, dst_type, cols, rows, std::move(imatrix));
++}
++
++bool sd_is_openclip_projection(const TensorStorage& source, const std::string& normalized_name, SDVersion version);
++
++template <typename Files>
++static bool needs_projection_transpose(const Files& files, bool names_converted, const TensorStorage& tensor,
++                                       SDVersion version) {
++    if (!names_converted || tensor.n_dims != 2 ||
++        !ends_with(tensor.name, ".transformer.text_model.text_projection")) {
++        return false;
++    }
++    // The catalog may contain an override or a Torch alias of the same storage.
++    // Resolve the source that won canonical name conversion in this file.
++    for (const auto& file : files) {
++        if (file.id != tensor.file_id || file.revision != tensor.file_revision)
++            continue;
++        const TensorStorage* match = nullptr;
++        for (const auto& [name, source] : file.tensors) {
++            if (source.file_index != tensor.file_index || source.offset != tensor.offset ||
++                source.index_in_zip != tensor.index_in_zip)
++                continue;
++
++            const auto prefixed = starts_with(name, file.prefix) ? name : file.prefix + name;
++            if ((file.scope == ModelLoader::FileScope::Overlay && convert_tensor_name(name, version) == tensor.name) ||
++                convert_tensor_name(prefixed, version) == tensor.name)
++                match = &source;
++        }
++        return match != nullptr && sd_is_openclip_projection(*match, tensor.name, version);
++    }
++    return false;
+ }
+ 
+ /*================================================= ModelLoader ==================================================*/
+@@ -1063,6 +1128,7 @@
+ 
+     LOG_VERBOSE("memory-mapping tensors...");
+ 
++    const auto version = version_ == VERSION_COUNT ? get_sd_version() : version_;
+     int64_t t_start = ggml_time_ms();
+ 
+     for (auto& fdata : file_data) {
+@@ -1134,7 +1200,8 @@
+                 tensor_storage.is_f8_e4m3 ||
+                 tensor_storage.is_f8_e5m2 ||
+ #endif
+-                tensor_storage.type != dst_tensor->type) {
++                tensor_storage.type != dst_tensor->type ||
++                needs_projection_transpose(files_, names_converted_, tensor_storage, version)) {
+                 continue;
+             }
+ 
+@@ -1408,11 +1475,12 @@
+                         return true;
+                     };
+ 
++                    const bool transpose_projection = needs_projection_transpose(files_, names_converted_, tensor_storage, imatrix_version);
+                     char* read_buf    = nullptr;
+                     char* target_buf  = nullptr;
+                     char* convert_buf = nullptr;
+                     if (dst_tensor->buffer == nullptr || ggml_backend_buffer_is_host(dst_tensor->buffer)) {
+-                        if (tensor_storage.type == dst_tensor->type) {
++                        if (tensor_storage.type == dst_tensor->type && !transpose_projection) {
+                             GGML_ASSERT(ggml_nbytes(dst_tensor) == tensor_storage.nbytes());
+                             if (tensor_storage.is_f64 || tensor_storage.is_i64) {
+                                 read_buffer.resize(tensor_storage.nbytes_to_read());
+@@ -1432,7 +1500,7 @@
+                         read_buf   = (char*)read_buffer.data();
+                         target_buf = read_buf;
+ 
+-                        if (tensor_storage.type != dst_tensor->type) {
++                        if (tensor_storage.type != dst_tensor->type || transpose_projection) {
+                             convert_buffer.resize(ggml_nbytes(dst_tensor));
+                             convert_buf = (char*)convert_buffer.data();
+                         }
+@@ -1458,7 +1526,7 @@
+                         f8_e5m2_to_f16_vec((uint8_t*)read_buf, (uint16_t*)target_buf, tensor_storage.nelements());
+ #endif
+                     }
+-                    if (tensor_storage.type != dst_tensor->type) {
++                    if (transpose_projection || tensor_storage.type != dst_tensor->type) {
+                         if (convert_buf == nullptr) {
+                             LOG_ERROR("read tensor data failed: too less memory for conversion");
+                             failed = true;
+@@ -1466,13 +1534,15 @@
+                         }
+                         std::string processed_name = convert_tensor_name(tensor_storage.name, imatrix_version);
+                         std::vector<float> imatrix = get_imatrix_collector().get_values(processed_name);
+-                        convert_tensor((void*)target_buf,
+-                                       tensor_storage.type,
+-                                       convert_buf,
+-                                       dst_tensor->type,
+-                                       (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
+-                                       (int)tensor_storage.ne[0],
+-                                       std::move(imatrix));
++                        if (transpose_projection) {
++                            sd_convert_transposed_projection(target_buf, tensor_storage.type, convert_buf,
++                                                             dst_tensor->type, (int)tensor_storage.ne[0],
++                                                             (int)tensor_storage.ne[1], std::move(imatrix));
++                        } else {
++                            convert_tensor(target_buf, tensor_storage.type, convert_buf, dst_tensor->type,
++                                           (int)tensor_storage.nelements() / (int)tensor_storage.ne[0],
++                                           (int)tensor_storage.ne[0], std::move(imatrix));
++                        }
+                     } else {
+                         convert_buf = read_buf;
+                     }
+diff --git a/src/convert.cpp b/src/convert.cpp
+--- a/src/convert.cpp
++++ b/src/convert.cpp
+@@ -23,6 +23,10 @@
+ #include "name_conversion.h"
+ #include "runtime/imatrix.h"
+ 
++bool sd_is_openclip_projection(const TensorStorage& source, const std::string& normalized_name, SDVersion version);
++void sd_convert_transposed_projection(void* src, ggml_type src_type, void* dst, ggml_type dst_type,
++                                      int rows, int cols, std::vector<float> imatrix);
++
+ struct TensorExportInfo {
+     TensorStorage storage;
+     ggml_type type;
+@@ -55,20 +59,35 @@
+         tensor_type = dst_type;
+     }
+ 
++    // A quantized source remains readable when its transposed row width cannot
++    // be exported in the original block format.
++    if (ends_with(name, ".transformer.text_model.text_projection") &&
++        tensor_storage.ne[0] % ggml_blck_size(tensor_type) != 0) {
++        return GGML_TYPE_F32;
++    }
+     return tensor_type;
+ }
+ 
+ static bool collect_tensors_for_export(ModelLoader& model_loader,
+                                        ggml_type type,
+                                        const TensorTypeRules& tensor_type_rules,
++                                       bool convert_name,
+                                        std::vector<TensorExportInfo>& tensors) {
++    const auto version = convert_name ? model_loader.get_sd_version() : VERSION_COUNT;
+     tensors.clear();
+     tensors.reserve(model_loader.get_tensor_storage_map().size());
+     for (const auto& kv : model_loader.get_tensor_storage_map()) {
+         const TensorStorage& tensor_storage = kv.second;
+         TensorExportInfo info;
+         info.storage = tensor_storage;
+-        info.type    = get_export_tensor_type(model_loader, tensor_storage, type, tensor_type_rules);
++        const bool transpose = convert_name && sd_is_openclip_projection(tensor_storage, convert_tensor_name(tensor_storage.name, version), version);
++        if (transpose) {
++            std::swap(info.storage.ne[0], info.storage.ne[1]);
++        }
++        info.type = get_export_tensor_type(model_loader, info.storage, type, tensor_type_rules);
++        if (transpose && info.storage.ne[0] % ggml_blck_size(info.type) != 0) {
++            info.type = GGML_TYPE_F32;
++        }
+         tensors.push_back(std::move(info));
+     }
+     LOG_INFO("collected %zu tensors for export", tensors.size());
+@@ -170,6 +189,7 @@
+ static bool export_tensor_from_memory(const TensorExportInfo& info,
+                                       const std::map<std::string, ggml_tensor*>& mem,
+                                       SDVersion version,
++                                      bool convert_name,
+                                       std::vector<uint8_t>& out) {
+     auto found = mem.find(info.storage.name);
+     if (found == mem.end() || found->second == nullptr || found->second->data == nullptr) {
+@@ -178,14 +198,16 @@
+     const TensorStorage& storage = info.storage;
+     out.resize(export_tensor_nbytes(info));
+     if (out.size() > 0) {
+-        std::vector<float> imatrix = get_imatrix_collector().get_values(convert_tensor_name(info.storage.name, version));
+-        convert_tensor(found->second->data,
+-                       found->second->type,
+-                       out.data(),
+-                       info.type,
+-                       (int)(storage.nelements() / storage.ne[0]),
+-                       (int)storage.ne[0],
+-                       std::move(imatrix));
++        const auto normalized_name = convert_tensor_name(storage.name, version);
++        auto imatrix = get_imatrix_collector().get_values(normalized_name);
++        const auto* tensor = found->second;
++        if (!convert_name && sd_is_openclip_projection(storage, normalized_name, version)) {
++            sd_convert_transposed_projection(tensor->data, tensor->type, out.data(), info.type,
++                                             (int)tensor->ne[1], (int)tensor->ne[0], std::move(imatrix));
++        } else {
++            convert_tensor(tensor->data, tensor->type, out.data(), info.type,
++                           (int)(storage.nelements() / storage.ne[0]), (int)storage.ne[0], std::move(imatrix));
++        }
+     }
+     return true;
+ }
+@@ -195,6 +217,7 @@
+                                const std::vector<TensorExportInfo>& tensors,
+                                const StreamingModelWriter& writer,
+                                int n_threads,
++                               bool convert_name,
+                                const std::map<std::string, ggml_tensor*>* mem,
+                                std::string* error) {
+     n_threads = n_threads > 0 ? n_threads : sd_get_num_physical_cores();
+@@ -276,7 +299,7 @@
+                 TensorExportJob job;
+                 job.info = tensors[tensor_index];
+                 try {
+-                    job.success = (mem != nullptr) && export_tensor_from_memory(job.info, *mem, version, job.data);
++                    job.success = (mem != nullptr) && export_tensor_from_memory(job.info, *mem, version, convert_name, job.data);
+                     if (!job.success) {
+                         job.success = load_tensor_for_export(model_loader, job);
+                     }
+@@ -347,7 +370,7 @@
+         return false;
+     }
+     model_loader.process_model_files(false, false);
+-    return stream_tensor_data(model_loader, output_path, tensors, writer, n_threads, mem, error);
++    return stream_tensor_data(model_loader, output_path, tensors, writer, n_threads, convert_name, mem, error);
+ }
+ 
+ static bool init_convert_path(ModelLoader& model_loader, const char* path, const char* prefix, bool& loaded_any) {
+@@ -374,7 +397,7 @@
+     TensorTypeRules type_rules = parse_tensor_type_rules(tensor_type_rules);
+ 
+     std::vector<TensorExportInfo> tensors;
+-    bool success = collect_tensors_for_export(model_loader, type, type_rules, tensors);
++    bool success = collect_tensors_for_export(model_loader, type, type_rules, convert_name, tensors);
+     std::string error;
+     if (success) {
+         std::unique_ptr<StreamingModelWriter> writer;
+@@ -474,12 +497,15 @@
+             // when the export converts the tensor again, so the merged weight is rounded once.
+             load_type = GGML_TYPE_F32;
+         }
+-        ggml_tensor* tensor = ggml_new_tensor(ctx, load_type, storage.n_dims, storage.ne);
++        const std::string merge_name = convert_tensor_name(name, version);
++        const auto& shape = sd_is_openclip_projection(storage, merge_name, version)
++                                ? merge_loader.get_tensor_storage_map().at(merge_name)
++                                : storage;
++        ggml_tensor* tensor = ggml_new_tensor(ctx, load_type, shape.n_dims, shape.ne);
+         if (tensor == nullptr) {
+             LOG_ERROR("failed to create tensor '%s' for in-memory convert", name.c_str());
+             return false;
+         }
+-        const std::string merge_name = convert_tensor_name(name, version);
+         auto& group                  = groups[component_for_tensor_name(merge_name)];
+         if (!group.emplace(merge_name, tensor).second) {
+             LOG_ERROR("duplicate tensor name '%s' after name conversion", merge_name.c_str());
