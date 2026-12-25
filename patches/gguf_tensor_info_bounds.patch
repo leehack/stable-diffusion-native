@@ -1,0 +1,34 @@
+diff --git a/src/model_io/gguf_io.cpp b/src/model_io/gguf_io.cpp
+--- a/src/model_io/gguf_io.cpp
++++ b/src/model_io/gguf_io.cpp
+@@ -11,7 +11,7 @@
+ 
+ #include "core/util.h"
+ #include "gguf.h"
+-#include "gguf_reader_ext.h"
++#include "model_io/gguf_reader_ext.h"
+ 
+ static void set_error(std::string* error, const std::string& message) {
+     if (error != nullptr) {
+diff --git a/src/model_io/gguf_reader_ext.h b/src/model_io/gguf_reader_ext.h
+--- a/src/model_io/gguf_reader_ext.h
++++ b/src/model_io/gguf_reader_ext.h
+@@ -154,6 +154,9 @@
+         if (!safe_read(fin, name_len))
+             throw std::runtime_error("read tensor name length failed");
+ 
++        // The file supplies both counts, so bound them before allocating.
++        if (name_len > remaining_bytes_)
++            throw std::runtime_error("read tensor name failed");
+         info.name.resize(name_len);
+         if (!safe_read(fin, (char*)info.name.data(), name_len))
+             throw std::runtime_error("read tensor name failed");
+@@ -162,6 +165,8 @@
+         if (!safe_read(fin, n_dims))
+             throw std::runtime_error("read tensor dims failed");
+ 
++        if (n_dims > remaining_bytes_ / sizeof(int64_t))
++            throw std::runtime_error("read tensor shape failed");
+         info.shape.resize(n_dims);
+         for (uint32_t i = 0; i < n_dims; i++) {
+             if (!safe_read(fin, info.shape[i]))
