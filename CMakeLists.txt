@@ -257,3 +257,18 @@ target_compile_definitions(stable-diffusion PRIVATE
 # sources and would drop the Metal guard without a build error.
 file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/sd_dart_definitions-$<CONFIG>.txt"
     CONTENT "$<JOIN:$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>,\n>\n")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_package(Threads REQUIRED)
+    # The mmap probe uses the runtime's compiled loader without exporting its C++ API.
+    add_executable(sd_projection_mmap_test EXCLUDE_FROM_ALL
+        tests/native/sdxl_projection_mmap_test.cpp
+        $<TARGET_OBJECTS:stable-diffusion>)
+    target_include_directories(sd_projection_mmap_test PRIVATE
+        "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
+    target_compile_definitions(sd_projection_mmap_test PRIVATE
+        "$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>")
+    target_compile_features(sd_projection_mmap_test PRIVATE cxx_std_17)
+    target_link_libraries(sd_projection_mmap_test PRIVATE ggml Threads::Threads onig sd-utf8proc zip)
+    set_target_properties(sd_projection_mmap_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()

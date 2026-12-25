@@ -1,10 +1,11 @@
-"""Check projection layout through the built library's conversion API."""
+"""Check projection layout in the built converter and native loader."""
 
 import ctypes
 import json
 import os
 import platform
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -63,6 +64,7 @@ class SdxlTextProjectionRuntimeTest(unittest.TestCase):
             if os.environ.get("SD_REQUIRE_RUNTIME"):
                 raise AssertionError(reason)
             raise unittest.SkipTest(reason)
+        cls.target = target
         cls.lib = ctypes.CDLL(str(library))
         cls.lib.sd_dart_progress_enable()
         cls.lib.sd_dart_log_enable()
@@ -188,6 +190,38 @@ class SdxlTextProjectionRuntimeTest(unittest.TestCase):
                 legacy = self.checkpoint(LINEAR, "F32", [32, 32], values)
                 legacy_gguf = self.convert(legacy, "legacy.gguf", dtype=dtype, names=False)
                 self.assert_tensor(self.convert(legacy_gguf), LINEAR, "F32", [32, 32], values)
+
+    def test_f32_projection_is_loaded_instead_of_bound_to_mmap(self):
+        build_dir = build.BUILD_ROOT / self.target
+        if not (build_dir / "CMakeCache.txt").is_file():
+            reason = f"no CMake build tree for the {self.target} native mmap probe"
+            if os.environ.get("SD_REQUIRE_RUNTIME"):
+                self.fail(reason)
+            self.skipTest(reason)
+        result = subprocess.run(
+            ["cmake", "--build", str(build_dir), "--config", "Release", "--target", "sd_projection_mmap_test", "-j", "2"],
+            capture_output=True, text=True, timeout=300,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        source = self.checkpoint(OPENCLIP, "F32", [4, 4], MATRIX)
+        result = subprocess.run(
+            [str(build_dir / "bin" / "sd_projection_mmap_test"), str(source)],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_quantized_projection_with_narrow_transposed_rows_exports_as_f32(self):
+        # Each source row fills one Q8_0 block with scale 1. The transposed rows have two elements.
+        values = (127, *range(1, 32), 127, *range(30, -1, -1))
+        source = self.checkpoint(OPENCLIP, "F32", [2, 32], values)
+        raw = self.convert(source, "narrow.gguf", dtype="q8_0", names=False)
+        # GGUF tensor entries store the projection's name, two dimensions and its ggml type.
+        encoded_name = struct.pack("<Q", len(OPENCLIP)) + OPENCLIP.encode()
+        data = raw.read_bytes()
+        metadata = data.index(encoded_name) + len(encoded_name)
+        self.assertEqual((2, 32, 2, 8), struct.unpack_from("<IQQI", data, metadata))
+        output = self.convert(raw, dtype="q8_0")
+        self.assert_tensor(output, LINEAR, "F32", [32, 2], transpose(values, 32))
 
     def test_lora_merge_preserves_adapter_on_another_encoder_weight(self):
         layer = "te2.text_model.encoder.layers.0.self_attn.out_proj"
