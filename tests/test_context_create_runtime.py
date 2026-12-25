@@ -4,9 +4,11 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
@@ -40,6 +42,7 @@ class ContextCreateRuntimeTest(unittest.TestCase):
         cls.directory = tempfile.TemporaryDirectory(prefix="sd-create-")
         cls.addClassCleanup(cls.directory.cleanup)
         cls.work = Path(cls.directory.name)
+        cls.library = library
         binaries = {}
         for name in ("context_create_runtime_test", "exit_teardown_runtime_test"):
             binaries[name] = cls.work / name
@@ -55,6 +58,34 @@ class ContextCreateRuntimeTest(unittest.TestCase):
                        check=True, capture_output=True, timeout=300)
         cls.model = cls.work / "fixture.safetensors"
         fixtures.write_weight_copies(source_model, {"F32": cls.model})
+
+    def test_malformed_gguf_counts_do_not_allocate(self):
+        # Runs the built library: a source-level test cannot show that the
+        # carried header is the one the library compiled.
+        probe = textwrap.dedent("""
+            import ctypes, resource, sys
+            library = ctypes.CDLL(sys.argv[1])
+            unit = 1 if sys.platform == "darwin" else 1024
+            peak = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+            before = peak()
+            scale = library.sd_upscaler_probe_scale(sys.argv[2].encode())
+            print(scale, peak() - before)
+        """)
+        header = b"GGUF" + struct.pack("<IQQ", 3, 1, 0)
+        for name, tensor in (
+            ("name", struct.pack("<Q", 1 << 30)),
+            ("dims", struct.pack("<QcI", 1, b"w", 1 << 27)),
+        ):
+            with self.subTest(count=name):
+                model = self.work / f"oversized-{name}.gguf"
+                model.write_bytes(header + tensor)
+                result = subprocess.run(
+                    [sys.executable, "-c", probe, str(self.library), str(model)],
+                    capture_output=True, text=True, timeout=60)
+                self.assertEqual(0, result.returncode, result.stderr)
+                scale, grown = map(int, result.stdout.split()[-2:])
+                self.assertEqual(0, scale)
+                self.assertLess(grown, 256 << 20)
 
     def command(self, model=None, *, backend="CPU", eager=True, vae="", tae=None, control="",
                 action="check", output=None, max_vram="", max_ram="", params_backend=""):
