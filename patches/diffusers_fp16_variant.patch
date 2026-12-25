@@ -1,0 +1,110 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -314,6 +314,20 @@
+     return add_file(file_path, prefix);
+ }
+ 
++static constexpr char diffusers_unet[]      = "unet/diffusion_pytorch_model.safetensors";
++static constexpr char diffusers_unet_fp16[] = "unet/diffusion_pytorch_model.fp16.safetensors";
++
++static bool diffusers_entry_missing(const std::string& path, bool& missing) {
++    std::error_code error;
++    const auto status = std::filesystem::symlink_status(std::filesystem::u8path(path), error);
++    missing           = status.type() == std::filesystem::file_type::not_found;
++    if (error && !missing) {
++        LOG_ERROR("cannot inspect model source '%s': %s", path.c_str(), error.message().c_str());
++        return false;
++    }
++    return true;
++}
++
+ bool ModelLoader::parse_file(const std::string& file_path, const std::string& prefix) {
+     FileStamp stamp;
+     if (!read_file_stamp(file_path, stamp)) {
+@@ -322,7 +336,7 @@
+     parsed_dependencies_.push_back(stamp);
+     if (is_directory(file_path)) {
+         const std::string diffusers_index_path   = path_join(file_path, "model_index.json");
+-        const std::string diffusers_unet_path    = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
++        const std::string diffusers_unet_path    = path_join(file_path, diffusers_unet);
+         const std::string safetensors_index_path = path_join(file_path, "model.safetensors.index.json");
+         bool has_index, has_unet, has_shard_index;
+         if (!inspect_optional_file(diffusers_index_path, has_index) ||
+@@ -330,8 +344,15 @@
+             !inspect_optional_file(safetensors_index_path, has_shard_index))
+             return false;
+         if (!has_index && !has_unet && has_shard_index) {
+-            LOG_VERBOSE("parse '%s' using root safetensors index, prefix = '%s'", file_path.c_str(), prefix.c_str());
+-            return parse_file(safetensors_index_path, prefix);
++            bool canonical_missing;
++            bool has_unet_fp16 = false;
++            if (!diffusers_entry_missing(diffusers_unet_path, canonical_missing) ||
++                (canonical_missing && !inspect_optional_file(path_join(file_path, diffusers_unet_fp16), has_unet_fp16)))
++                return false;
++            if (!has_unet_fp16) {
++                LOG_VERBOSE("parse '%s' using root safetensors index, prefix = '%s'", file_path.c_str(), prefix.c_str());
++                return parse_file(safetensors_index_path, prefix);
++            }
+         }
+         LOG_VERBOSE("parse '%s' using diffusers format, prefix = '%s'", file_path.c_str(), prefix.c_str());
+         return init_from_diffusers_file(file_path, prefix);
+@@ -530,20 +551,44 @@
+ /*================================================= DiffusersModelLoader ==================================================*/
+ 
+ bool ModelLoader::init_from_diffusers_file(const std::string& file_path, const std::string& prefix) {
+-    std::string unet_path   = path_join(file_path, "unet/diffusion_pytorch_model.safetensors");
+-    std::string vae_path    = path_join(file_path, "vae/diffusion_pytorch_model.safetensors");
+-    std::string clip_path   = path_join(file_path, "text_encoder/model.safetensors");
+-    std::string clip_g_path = path_join(file_path, "text_encoder_2/model.safetensors");
+-
+-    if (!parse_file(unet_path, prefix + "unet.")) {
+-        return false;
+-    }
+-
+-    for (const auto& [path, component_prefix] : {std::pair{vae_path, "vae."},
+-                                                 {clip_path, "te."},
+-                                                 {clip_g_path, "te.1."}}) {
+-        bool exists;
+-        if (!inspect_optional_file(path, exists) || (exists && !parse_file(path, prefix + component_prefix)))
++    auto resolve_component = [&](const char* canonical, const char* fp16, std::string& path, bool& exists) {
++        path = path_join(file_path, canonical);
++        if (!inspect_optional_file(path, exists))
++            return false;
++        if (exists)
++            return true;
++
++        bool missing;
++        if (!diffusers_entry_missing(path, missing))
++            return false;
++        if (missing) {
++            const auto variant = path_join(file_path, fp16);
++            if (!inspect_optional_file(variant, exists))
++                return false;
++            if (exists)
++                path = variant;
++        }
++        return true;
++    };
++
++    std::string path;
++    bool exists;
++    if (!resolve_component(diffusers_unet, diffusers_unet_fp16, path, exists) ||
++        !parse_file(path, prefix + "unet."))
++        return false;
++
++    const struct {
++        const char* canonical;
++        const char* fp16;
++        const char* prefix;
++    } components[] = {
++        {"vae/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.fp16.safetensors", "vae."},
++        {"text_encoder/model.safetensors", "text_encoder/model.fp16.safetensors", "te."},
++        {"text_encoder_2/model.safetensors", "text_encoder_2/model.fp16.safetensors", "te.1."},
++    };
++    for (const auto& component : components) {
++        if (!resolve_component(component.canonical, component.fp16, path, exists) ||
++            (exists && !parse_file(path, prefix + component.prefix)))
+             return false;
+     }
+     return true;
