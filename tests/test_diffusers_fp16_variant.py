@@ -158,6 +158,16 @@ class DiffusersFp16VariantTest(unittest.TestCase):
         canonical.with_suffix(".safetensors.index.json").write_text("{}")
         self.assertEqual(reference, self.convert(model))
 
+    def test_optional_fp16_components_with_canonical_unet(self):
+        for component in ("vae", "text_encoder"):
+            with self.subTest(component=component):
+                model = self.root / component
+                make_directory(model)
+                reference = self.convert(model)
+                self.assert_components(reference, COMPONENTS)
+                weight(model, component).rename(weight(model, component, True))
+                self.assertEqual(reference, self.convert(model))
+
     def root_index(self, model):
         write_model(model / "shard.safetensors", {"shard.weight": ("F16", [1], (30,))})
         (model / "model.safetensors.index.json").write_text(
@@ -176,8 +186,11 @@ class DiffusersFp16VariantTest(unittest.TestCase):
     def test_missing_unet_still_fails(self):
         model = self.root / "missing"
         make_directory(model)
-        weight(model, "unet").unlink()
-        self.assertIsNone(self.convert(model))
+        canonical = weight(model, "unet")
+        canonical.unlink()
+        diagnostic = b"\n".join(self.failure_log(model))
+        self.assertIn(bytes(canonical), diagnostic)
+        self.assertNotIn(bytes(weight(model, "unet", True)), diagnostic)
 
     def make_symlink(self, path, target):
         try:
@@ -249,7 +262,7 @@ class DiffusersFp16VariantTest(unittest.TestCase):
                     parked.rename(variant)
                     self.assertEqual(expected, self.failure_log(model))
 
-    def test_compiled_loader_family_and_dependency_stamps(self):
+    def native_probe(self):
         if not (self.build_dir / "CMakeCache.txt").is_file():
             reason = "no CMake build tree for the native dependency probe"
             if os.environ.get("SD_REQUIRE_RUNTIME"):
@@ -261,22 +274,38 @@ class DiffusersFp16VariantTest(unittest.TestCase):
             text=True, capture_output=True, timeout=300,
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
-        probe = self.build_dir / "bin" / "sd_diffusers_fp16_variant_test"
+        return self.build_dir / "bin" / "sd_diffusers_fp16_variant_test"
+
+    def run_probe(self, probe, *args):
+        result = subprocess.run([probe, *args], text=True, capture_output=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def test_compiled_loader_family_and_dependency_stamps(self):
+        probe = self.native_probe()
         for family in ("sd1", "sd2", "sdxl"):
             with self.subTest(family=family):
                 model = self.root / family
                 make_directory(model, family=family, variants=COMPONENTS)
-                result = subprocess.run([probe, model, family], text=True, capture_output=True, timeout=30)
-                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.run_probe(probe, model, family)
         for component in ("unet", "vae", "text_encoder"):
             with self.subTest(component=component):
                 model = self.root / component
                 make_directory(model, variants=COMPONENTS)
-                result = subprocess.run(
-                    [probe, model, "sdxl", weight(model, component, True), weight(model, component)],
-                    text=True, capture_output=True, timeout=30,
-                )
-                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.run_probe(probe, model, "sdxl", weight(model, component, True), weight(model, component))
+
+    def test_missing_fp16_probe_records_dependency_and_checks_access(self):
+        probe = self.native_probe()
+        model = self.root / "missing-fp16"
+        make_directory(model)
+        source = weight(model, "vae")
+        parked = self.root / "parked.safetensors"
+        source.rename(parked)
+        variant = weight(model, "vae", True)
+        with self.subTest(check="access"):
+            # With no variant to parse, only the initial optional-file probe can enforce the policy.
+            self.run_probe(probe, model, "deny", variant)
+        with self.subTest(check="dependency"):
+            self.run_probe(probe, model, "sdxl", parked, variant)
 
 
 if __name__ == "__main__":
