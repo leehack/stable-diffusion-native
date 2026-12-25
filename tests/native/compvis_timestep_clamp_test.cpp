@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     };
 
     CompVisDenoiser denoiser{};
+    denoiser.log_sigmas[1]             = std::log(3.0f);
     denoiser.log_sigmas[TIMESTEPS - 1] = std::log(2.0f);
     for (const auto& test : cases) {
         if (test.name != argv[1]) continue;

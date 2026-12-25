@@ -39,6 +39,8 @@ OVERSIZED = {
     "name wraps": (gguf(tensor(b"", (), name_len=2**64 - 1)), NAME_FAILED),
     "dims at limit": (gguf(tensor(b"w", (), n_dims=2**32 - 1)), SHAPE_FAILED),
     "dims 256 Ki": (gguf(tensor(b"w", (), n_dims=256 * 1024)), SHAPE_FAILED),
+    # Eight times this count wraps to zero in 32 bits.
+    "dims wrap": (gguf(tensor(b"w", (), n_dims=2**29)), SHAPE_FAILED),
     # Fewer dimensions than bytes left, but more than those bytes can hold.
     "dims over padding": (gguf(tensor(b"w", (), n_dims=150 * 1024)) + bytes(200 * 1024),
                           SHAPE_FAILED),
