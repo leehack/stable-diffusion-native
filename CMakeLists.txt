@@ -138,6 +138,7 @@ sd_native_carry_patch(ctx_prepare_components_v2.patch src/api/generation_program
 sd_native_carry_patch(upscaler_wrapper_hooks_v1.patch src/api/upscaler.cpp)
 sd_native_carry_patch(ays_model_family.patch src/dgl/bindings/components.cpp)
 sd_native_carry_patch(sdxl_diffusers_text_encoder_names.patch src/name_conversion.cpp)
+sd_native_carry_patch(sdxl_openclip_text_projection.patch src/model_loader_files.cpp src/model_loader.cpp src/convert.cpp)
 sd_native_carry_patch(compvis_timestep_clamp.patch src/runtime/denoiser.hpp)
 sd_native_carry_patch(gguf_tensor_info_bounds.patch src/model_io/gguf_reader_ext.h src/model_io/gguf_io.cpp)
 sd_native_carry_patch(intrinsic_tiny_decoder_policy.patch src/api/generation.cpp src/api/api.cpp)
