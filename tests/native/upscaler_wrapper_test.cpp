@@ -253,6 +253,29 @@ void unique_ids(const char* model, const char* backend) {
     check_tiles(after, reopened_info.id, 1);
 }
 
+void reject_layout(const char* model, const char* backend, const char* replacement,
+                   const char* recovery) {
+    const auto options = image_test::upscaler_options(replacement, backend, 16);
+    sd_upscaler_t* out = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(options.get(), &out) == SD_STATUS_LOAD_FAILED);
+    char error[2048]{};
+    CHECK(out == nullptr && sd_dart_last_error(error, sizeof(error)) > 0);
+    CHECK(sd_dart_exit_tracked_count() == 0);
+
+    auto handle = create(model, backend, 16);
+    const auto request = image_test::upscale_options(9, 7);
+    const auto expected = upscale(handle.get(), request.get(), 18, 14);
+    CHECK(std::rename(replacement, model) == 0);
+    sd_result_t* result = nullptr;
+    CHECK(sd_dart_upscale_v1(handle.get(), request.get(), &result) == SD_STATUS_LOAD_FAILED);
+    CHECK(result == nullptr && sd_dart_last_error(error, sizeof(error)) > 0);
+
+    CHECK(std::rename(recovery, model) == 0);
+    CHECK(upscale(handle.get(), request.get(), 18, 14) == expected);
+    handle.reset();
+    CHECK(sd_dart_exit_tracked_count() == 0);
+}
+
 void reject(const char* model, const char* backend, bool may_fail_on_upscale) {
     const auto options = image_test::upscaler_options(model, backend, 16);
     sd_upscaler_t* out = nullptr;
@@ -294,6 +317,9 @@ int main(int argc, char** argv) {
         refresh(model, backend, argv[4], argv[5], argv[6], std::atoi(argv[7]), std::atoi(argv[8]) != 0);
     } else if (scenario == "unique-ids") {
         unique_ids(model, backend);
+    } else if (scenario == "reject-layout") {
+        CHECK(argc == 6);
+        reject_layout(model, backend, argv[4], argv[5]);
     } else if (scenario == "reject" || scenario == "truncated") {
         reject(model, backend, scenario == "truncated");
     } else if (scenario == "rgb") {
