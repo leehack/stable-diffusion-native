@@ -36,20 +36,20 @@ def esrgan_shapes():
     return shapes
 
 
-def mosr_shapes(scale=2):
+def mosr_shapes(scale=2, *, dim=4, hidden=6, conv_ch=4, kernel=3):
     shapes = {}
-    convolutions(shapes, "gblocks.0", 3, 4)
-    shapes.update({"gblocks.1.norm.weight": (4,), "gblocks.1.norm.bias": (4,)})
-    convolutions(shapes, "gblocks.1.fc1", 4, 12)
-    convolutions(shapes, "gblocks.1.conv", 1, 4)
-    convolutions(shapes, "gblocks.1.fc2", 6, 4)
-    convolutions(shapes, "gblocks.2", 4, 8)
-    convolutions(shapes, "gblocks.4", 8, 4)
-    convolutions(shapes, "gblocks.6", 4, 4, 1)
-    convolutions(shapes, "shortcut.block.0", 3, 4)
-    convolutions(shapes, "shortcut.block.2", 4, 4)
-    convolutions(shapes, "shortcut.conv11", 3, 4, 1)
-    convolutions(shapes, "upsampler.0", 4, 3 * scale * scale)
+    convolutions(shapes, "gblocks.0", 3, dim)
+    shapes.update({"gblocks.1.norm.weight": (dim,), "gblocks.1.norm.bias": (dim,)})
+    convolutions(shapes, "gblocks.1.fc1", dim, 2 * hidden)
+    convolutions(shapes, "gblocks.1.conv", 1, conv_ch, kernel)
+    convolutions(shapes, "gblocks.1.fc2", hidden, dim)
+    convolutions(shapes, "gblocks.2", dim, 2 * dim)
+    convolutions(shapes, "gblocks.4", 2 * dim, dim)
+    convolutions(shapes, "gblocks.6", dim, dim, 1)
+    convolutions(shapes, "shortcut.block.0", 3, dim)
+    convolutions(shapes, "shortcut.block.2", dim, dim)
+    convolutions(shapes, "shortcut.conv11", 3, dim, 1)
+    convolutions(shapes, "upsampler.0", dim, 3 * scale * scale)
     return shapes
 
 
@@ -130,6 +130,39 @@ class UpscalerWrapperTest(unittest.TestCase):
 
     def test_pixelshuffle_mosr(self):
         self.run_scenario("exercise", self.mosr, "mosr", "2")
+
+    def test_pixelshuffle_mosr_without_identity_channels(self):
+        model = self.root / "mosr-no-identity.safetensors"
+        write_safetensors(model, mosr_shapes(hidden=1, conv_ch=1, kernel=1))
+        self.run_scenario("exercise", model, "mosr", "2")
+
+    def test_refuses_incompatible_mosr_layers_at_load_and_refresh(self):
+        layouts = {
+            "empty features": mosr_shapes(dim=0),
+            "empty depthwise width": mosr_shapes(conv_ch=0),
+            "even kernel": mosr_shapes(kernel=4),
+            "extra inputs per depthwise group": {
+                **mosr_shapes(), "gblocks.1.conv.weight": (4, 2, 3, 3),
+            },
+        }
+        for tensor, shape in {
+            "gblocks.1.conv.weight": (4, 1, 3, 5),
+            "gblocks.1.fc1.weight": (13, 4, 3, 3),
+            "gblocks.1.fc2.weight": (4, 7, 3, 3),
+            "gblocks.1.norm.weight": (5,),
+            "upsampler.0.weight": (12, 5, 3, 3),
+        }.items():
+            layouts[tensor] = {**mosr_shapes(), tensor: shape}
+
+        for layout, shapes in layouts.items():
+            with self.subTest(layout=layout):
+                model = self.root / "mutable-layout.safetensors"
+                invalid = self.root / "invalid-layout.safetensors"
+                recovery = self.root / "recovered-layout.safetensors"
+                write_safetensors(model, mosr_shapes())
+                write_safetensors(invalid, shapes)
+                write_safetensors(recovery, mosr_shapes())
+                self.run_scenario("reject-layout", model, str(invalid), str(recovery))
 
     def test_reports_model_selected_after_replacement(self):
         for scale, cancel in ((1, False), (2, False), (2, True)):

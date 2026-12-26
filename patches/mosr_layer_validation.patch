@@ -1,0 +1,11 @@
+diff --git a/src/model/upscaler/mosr.hpp b/src/model/upscaler/mosr.hpp
+--- a/src/model/upscaler/mosr.hpp
++++ b/src/model/upscaler/mosr.hpp
+@@ -35,3 +35,6 @@
+         // The upscaler feeds RGB tiles, so only 3-channel models are usable.
+-        return in_ch == 3 && scale > 0 && n_block > 0 && conv_ch <= hidden;
++        // The grouped branch needs channels, and padding kernel_size / 2
++        // preserves the spatial size of the other gated branches only for odd kernels.
++        return in_ch == 3 && scale > 0 && n_block > 0 && dim > 0 &&
++               conv_ch > 0 && conv_ch <= hidden && kernel_size % 2 == 1;
+     }
