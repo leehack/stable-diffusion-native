@@ -149,6 +149,7 @@ sd_native_carry_patch(lora_merge_fp8_refusal.patch src/dgl/models/model_runtime.
 sd_native_carry_patch(lora_required_v2.patch src/api/generation.cpp src/api/generation_program.cpp
     src/dgl/models/lora.h src/dgl/models/lora.cpp src/dgl/models/model_base.h
     src/model/adapter/lora.hpp src/model/adapter/lora_merge.cpp)
+sd_native_carry_patch(lora_variant_cache_bound.patch src/api/api.cpp src/api/generation.cpp src/api/generation.h)
 if(APPLE)
     # Preserve the original source and log line numbers in non-Apple binaries.
     sd_native_carry_patch(auto_fit_disk_fallback.patch src/dgl/run_plan.cpp)
