@@ -352,7 +352,8 @@ frees nothing and leaves exit status, host callbacks and libc stream flushing
 to the host. Guarded work started after the handler begins returns
 `SD_STATUS_BUSY`.
 
-The first GPU discovery can still race C exit() while the driver opens.
+The first GPU discovery can still race C exit() while the driver opens, and
+the process can then crash or hang.
 Query devices before starting workers to avoid that window. Raw upstream
 calls bypass the wait. If it expires while a worker still uses the driver,
 driver teardown may race that worker.
@@ -391,8 +392,9 @@ upstream, also under AddressSanitizer and ThreadSanitizer.
 `tests/test_exit_teardown_runtime.py` runs it against a built macOS runtime
 and a real `sd_ctx_t`, on Metal and on the CPU: the test writes a 12 MB
 PixArt model itself, so CI needs no download. Against a built Linux runtime
-(`SD_EXIT_TEARDOWN_TARGET`) the same supported scenarios must preserve host callbacks and native cleanup
-ordering on the CPU; raw exits with a call in flight remain diagnostic; what a Vulkan
+(`SD_EXIT_TEARDOWN_TARGET`) its own scenarios, exits during a load, a
+generation and an upscale among them, must preserve host callbacks and native
+cleanup ordering on the CPU; what a Vulkan
 target does on its first Vulkan device, Mesa lavapipe in CI, is reported and
 not failed. Where no Metal residency set is
 live, as on GitHub's macOS runners, an untracked context exits cleanly and the

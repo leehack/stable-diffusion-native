@@ -156,7 +156,7 @@ def annotate(level: str, message: str) -> None:
 @unittest.skipUnless(sys.platform == "linux" and LINUX_TARGET,
                      "set SD_EXIT_TEARDOWN_TARGET to a built Linux target")
 class ExitWaitRuntimeTest(unittest.TestCase):
-    """On Linux exit() frees nothing and ends the process under a call in flight.
+    """On Linux exit() frees nothing and waits for guarded GPU work.
 
     The scenarios have to pass on the CPU. For a Vulkan target they also run
     on its first Vulkan device, where the outcome is reported, not failed: it
