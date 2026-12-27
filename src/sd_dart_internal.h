@@ -47,6 +47,18 @@ void sd_dart_graph_split_install();
 #define SD_DART_EXIT_ON_LINUX 0
 #endif
 
+#if SD_DART_EXIT_ON_LINUX
+bool sd_dart_exit_driver_is_armed();
+void sd_dart_exit_arm_discovered_driver();
+void sd_dart_discover_driver_for_exit() noexcept;
+bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend);
+void sd_dart_exit_classify_generation(const sd_dgl_ctx_t* execution,
+                                     const char* backend, const char* params_backend);
+bool sd_dart_upscaler_is_cpu_only(const sd_upscaler_t* upscaler);
+void sd_dart_try_cancel_context(sd_ctx_t* context);
+void sd_dart_try_cancel_upscaler(sd_upscaler_t* upscaler);
+#endif
+
 // A call that uses the statics of the library without a tracked object, as a
 // query of ggml's device registry does. Exit teardown waits for it whatever
 // is tracked, with the bound of a load, and it blocks once teardown has

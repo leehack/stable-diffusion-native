@@ -68,15 +68,22 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // static of this library is destroyed.
 //
 // On Linux, Android excepted, owned statics stay alive until the process is
-// gone. C exit() runs no wrapper handler, wait, automatic free, forced _exit
-// or late-call refusal. Host callbacks and libc stream flushing run normally.
+// gone. After GPU discovery, a C exit() handler requests cancellation and
+// waits up to work_wait_ms (15 s by default) for guarded model creation,
+// generation, upscaling and frees on other threads. Work known to use only CPU does
+// not hold up exit. Guarded work begun after the handler starts returns
+// SD_STATUS_BUSY. The handler frees nothing and preserves normal host exit
+// callbacks, stream flushing and exit status.
 //
-// Before C exit(), stop and join workers and shut down Dart isolates / the
-// Flutter engine. Await isolate exit and native finalizers, not just a kill
-// request. A direct C exit() with live Dart isolates can abort the VM without
-// this library (llamadart#977). Retained owned statics do not protect driver
-// or BLAS destructors. Do not invoke explicit teardown before worker joins:
-// it parks later guarded calls and can deadlock those joins.
+// C exit() during the first GPU driver discovery is outside the wait's
+// coverage. Query the devices before starting workers to avoid that window.
+// Raw upstream calls bypass the wait. If it expires, driver shutdown proceeds
+// even if there is still work in flight. A direct C exit() with live Dart
+// isolates can abort the VM independently (llamadart#977).
+//
+// For orderly shutdown, stop and join workers, then shut down Dart isolates
+// or the Flutter engine and await native finalizers. Explicit teardown parks
+// later guarded calls and can deadlock worker joins if it runs first.
 //
 // quick_exit() and _exit() run nothing. Apple automatic teardown and explicit
 // sd_dart_exit_teardown() on every platform are unchanged.

@@ -1,17 +1,18 @@
 diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
 --- a/src/api/upscaler.cpp
 +++ b/src/api/upscaler.cpp
-@@ -1,6 +1,9 @@
+@@ -1,6 +1,10 @@
  #include "api/generation.h"
 
 +#include <cstring>
 +
  #include "api/result.h"
++#include "sd_dart_internal.h"
 +#include "core/ggml_runner.h"
  #include "dgl/executor.h"
  #include "dgl/models/upscaler.h"
  #include "dgl/run_plan.h"
-@@ -15,6 +18,31 @@
+@@ -15,6 +19,48 @@
      explicit sd_upscaler(const sd_opt_t* options)
          : context(options, sd::api::Upscaler) {}
  };
@@ -25,6 +26,23 @@ diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
 +    if (context.active_run)
 +        context.active_run->set_cancelled(true);
 +}
++
++#if SD_DART_EXIT_ON_LINUX
++bool sd_dart_upscaler_is_cpu_only(const sd_upscaler_t* upscaler) {
++    const auto& settings = upscaler->context.model.config.context;
++    return sd_dart_backend_is_explicit_cpu(settings.backend, settings.params_backend);
++}
++
++void sd_dart_try_cancel_upscaler(sd_upscaler_t* upscaler) {
++    auto& context = upscaler->context;
++    std::unique_lock<std::recursive_mutex> lock(context.mutex, std::try_to_lock);
++    if (!lock.owns_lock() || !context.executing)
++        return;
++    context.cancellation.store(SD_CANCEL_ALL);
++    if (context.active_run)
++        context.active_run->set_cancelled(true);
++}
++#endif
 +
 +static bool copy_architecture(const sd::dgl::models::ImageUpscaler& model, char* out, size_t capacity) {
 +    if (!out || capacity == 0)
@@ -43,7 +61,7 @@ diff --git a/src/api/upscaler.cpp b/src/api/upscaler.cpp
 
  namespace sd::api {
      static std::string upscale_source(const OptConfig& config, int repeats) {
-@@ -131,3 +159,36 @@
+@@ -131,3 +177,36 @@
      },
                           SD_STATUS_GENERATION_FAILED);
  }

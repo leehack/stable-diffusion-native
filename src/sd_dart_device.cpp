@@ -21,12 +21,6 @@ bool is_gpu(ggml_backend_dev_t device) {
     return type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU;
 }
 
-// Registers the backends the way upstream does before it lists or picks a
-// device, dynamically loaded ones included.
-void register_backends() {
-    sd_list_devices(nullptr, 0);
-}
-
 ggml_backend_dev_t find_device(int32_t index) {
     if (index == SD_DART_GPU_DEFAULT_DEVICE) {
         // Upstream's choice for a context without a backend name.
@@ -43,6 +37,16 @@ ggml_backend_dev_t find_device(int32_t index) {
     return nullptr;
 }
 
+// Includes dynamically loaded backends, as in upstream device selection.
+void register_backends() {
+    sd_list_devices(nullptr, 0);
+#if SD_DART_EXIT_ON_LINUX
+    if (!sd_dart_exit_driver_is_armed() && find_device(SD_DART_GPU_DEFAULT_DEVICE)) {
+        sd_dart_exit_arm_discovered_driver();
+    }
+#endif
+}
+
 void copy_text(char* destination, size_t capacity, const char* text) {
     const size_t length = text != nullptr ? std::min(std::strlen(text), capacity - 1) : 0;
     if (length > 0) {
@@ -52,6 +56,17 @@ void copy_text(char* destination, size_t capacity, const char* text) {
 }
 
 }  // namespace
+
+#if SD_DART_EXIT_ON_LINUX
+void sd_dart_discover_driver_for_exit() noexcept {
+    if (!SD_DART_GPU_BACKEND || sd_dart_exit_driver_is_armed()) return;
+    try {
+        register_backends();
+    } catch (...) {
+        // Upstream creation still handles backend failures through its C API.
+    }
+}
+#endif
 
 bool sd_dart_default_gpu_is_integrated() {
     register_backends();

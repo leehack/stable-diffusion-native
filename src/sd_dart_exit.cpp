@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -15,8 +16,16 @@
 #include <utility>
 #include <vector>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || SD_DART_EXIT_ON_LINUX
 #include <dlfcn.h>
+#endif
+
+#if SD_DART_EXIT_ON_LINUX
+#include <unistd.h>
+
+// GCC declares __dso_handle itself once a precompiled header registers a
+// destructor, so this names the symbol without redeclaring it.
+extern "C" __attribute__((visibility("hidden"))) void* sd_dart_dso_handle __asm__("__dso_handle");
 #endif
 
 // Set by the top-level CMakeLists.txt: whether Metal is compiled in.
@@ -37,6 +46,9 @@ struct Entry {
     bool record_progress     = false;
     bool preview_registered = false;
     sd_dart_upscaler_info_t upscaler_info{};
+#if SD_DART_EXIT_ON_LINUX
+    bool cpu_only = false;
+#endif
 };
 
 // A thread that just left a call in flight usually still makes short calls on
@@ -64,6 +76,11 @@ struct Registry {
     int32_t work_wait_ms = 15000;
     std::atomic<bool> armed{false};
     std::atomic<bool> torn_down{false};
+#if SD_DART_EXIT_ON_LINUX
+    std::atomic<pid_t> driver_exit_pid{0};
+    int32_t gpu_work_calls = 0;
+    bool exiting = false;
+#endif
 };
 
 Registry& state() {
@@ -79,6 +96,67 @@ thread_local int32_t call_depth = 0;
 
 // Loads and generations in flight on this thread.
 thread_local int32_t work_depth = 0;
+
+#if SD_DART_EXIT_ON_LINUX
+thread_local int32_t gpu_work_depth = 0;
+
+void try_cancel_work(void* object, const Entry& entry);
+
+void stop_gpu_work_at_exit(void* registered_pid) {
+    if (static_cast<pid_t>(reinterpret_cast<intptr_t>(registered_pid)) != getpid()) return;
+
+    Registry& registry = state();
+    std::unique_lock<std::mutex> lock(registry.mutex);
+    if (registry.exiting) return;
+    registry.exiting = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(registry.work_wait_ms);
+    while (registry.gpu_work_calls > gpu_work_depth) {
+        if (std::chrono::steady_clock::now() >= deadline) return;
+        for (const auto& [object, entry] : registry.objects) {
+            try_cancel_work(object, entry);
+        }
+        const auto next_cancel = std::chrono::steady_clock::now() + kCancelInterval;
+        registry.idle.wait_until(lock, std::min(deadline, next_cancel));
+    }
+}
+
+void register_gpu_exit(bool after_create) {
+    Registry& registry = state();
+    const pid_t pid = getpid();
+    using Register = int (*)(void (*)(void*), void*, void*);
+    static const auto system_register = reinterpret_cast<Register>(dlsym(RTLD_NEXT, "__cxa_atexit"));
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.exiting || !system_register) return;
+
+    const bool armed = registry.driver_exit_pid.load() == pid;
+    if (armed != after_create) return;
+
+    // Exit runs the newest registration first. Keep the image association so
+    // unloading it cannot leave a callback pointing into unmapped code.
+    if (system_register(stop_gpu_work_at_exit, reinterpret_cast<void*>(static_cast<intptr_t>(pid)),
+                        &sd_dart_dso_handle) == 0) {
+        registry.driver_exit_pid = pid;
+    }
+}
+#endif
+
+#if SD_DART_EXIT_ON_LINUX
+// Called with the registry locked, around work that may use a GPU driver.
+void begin_gpu_work(Registry& registry, bool gpu_work) {
+    if (gpu_work) {
+        ++registry.gpu_work_calls;
+        ++gpu_work_depth;
+    }
+}
+
+void end_gpu_work(Registry& registry, bool gpu_work) {
+    if (gpu_work) {
+        --registry.gpu_work_calls;
+        --gpu_work_depth;
+        registry.idle.notify_all();
+    }
+}
+#endif
 
 // What a call in flight is to teardown, beyond something to wait for.
 enum CallKind : int {
@@ -146,7 +224,11 @@ void arm() {
 
 bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage,
             bool control_net = false, bool record_progress = false,
-            const sd_dart_upscaler_info_t& upscaler_info = {}) {
+            const sd_dart_upscaler_info_t& upscaler_info = {}
+#if SD_DART_EXIT_ON_LINUX
+            , bool cpu_only = false
+#endif
+            ) {
     if (object == nullptr || free_fn == nullptr ||
         stage < SD_DART_EXIT_STAGE_CONTEXT_USER || stage > SD_DART_EXIT_STAGE_RESOURCE) {
         return false;
@@ -159,6 +241,9 @@ bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int3
         }
         registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++,
                                     false, control_net, record_progress, false, upscaler_info};
+#if SD_DART_EXIT_ON_LINUX
+        registry.objects.at(object).cpu_only = cpu_only;
+#endif
     }
     arm();
     return true;
@@ -207,18 +292,35 @@ struct Call {
         : kind(kind) {
         Registry& registry = state();
         std::unique_lock<std::mutex> lock(registry.mutex);
+#if SD_DART_EXIT_ON_LINUX
+        counted = !registry.exiting && admit(registry, lock);
+#else
         counted = admit(registry, lock);
+#endif
         if (counted) {
             enter_call(registry, kind);
+#if SD_DART_EXIT_ON_LINUX
+            begin_gpu_work(registry, gpu_work);
+#endif
         }
     }
     ~Call() {
         if (counted) {
             Registry& registry = state();
             std::unique_lock<std::mutex> lock(registry.mutex);
+#if SD_DART_EXIT_ON_LINUX
+            mark_cpu_only(registry);
+#endif
             leave_call(registry, lock, kind);
         }
     }
+#if SD_DART_EXIT_ON_LINUX
+    void mark_cpu_only(Registry& registry) {
+        end_gpu_work(registry, gpu_work);
+        gpu_work = false;
+    }
+    bool gpu_work = true;
+#endif
     Call(const Call&)            = delete;
     Call& operator=(const Call&) = delete;
 
@@ -252,13 +354,39 @@ void cancel_context(void* object) {
     sd_cancel_generation(static_cast<sd_ctx_t*>(object), SD_CANCEL_ALL);
 }
 
+#if SD_DART_EXIT_ON_LINUX
+void try_cancel_work(void* object, const Entry& entry) {
+    if (entry.cancel_fn == cancel_context) {
+        sd_dart_try_cancel_context(static_cast<sd_ctx_t*>(object));
+    } else if (entry.cancel_fn == cancel_upscaler && !entry.cpu_only) {
+        sd_dart_try_cancel_upscaler(static_cast<sd_upscaler_t*>(object));
+    }
+}
+
+struct GenerationAdmission;
+thread_local GenerationAdmission* current_generation = nullptr;
+
+struct GenerationAdmission {
+    const sd_dgl_ctx_t* execution;
+    Call& call;
+    GenerationAdmission* previous = current_generation;
+
+    GenerationAdmission(const sd_dgl_ctx_t* execution, Call& call)
+        : execution(execution), call(call) {
+        current_generation = this;
+    }
+
+    ~GenerationAdmission() { current_generation = previous; }
+};
+#endif
+
 }  // namespace
 
 #if defined(__APPLE__) || SD_DART_EXIT_ON_LINUX
 extern "C" {
 // Keep the definition hidden and owned by this image. Linux drops owned
-// static destructors without registering an exit callback. Host callbacks
-// and dependency destructors retain their normal libc ordering.
+// static destructors. The GPU wait registers separately with libc so host
+// callbacks and dependency destructors retain their normal ordering.
 __attribute__((visibility("hidden"))) int __cxa_atexit(void (*destroy)(void*), void* object, void* dso_handle) {
 #if SD_DART_EXIT_ON_LINUX
     (void)destroy;
@@ -283,6 +411,32 @@ __attribute__((visibility("hidden"))) int __cxa_atexit(void (*destroy)(void*), v
 }
 #endif
 
+#if SD_DART_EXIT_ON_LINUX
+bool sd_dart_exit_driver_is_armed() {
+    return state().driver_exit_pid.load() == getpid();
+}
+
+void sd_dart_exit_arm_discovered_driver() {
+    if (!sd_dart_exit_driver_is_armed()) register_gpu_exit(false);
+}
+
+bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend) {
+    const auto is_cpu = [](const char* name) {
+        return name && (std::strcmp(name, "cpu") == 0 || std::strcmp(name, "CPU") == 0);
+    };
+    return is_cpu(backend) && (!params_backend || !*params_backend || is_cpu(params_backend));
+}
+
+void sd_dart_exit_classify_generation(const sd_dgl_ctx_t* execution,
+                                     const char* backend, const char* params_backend) {
+    if (!current_generation || current_generation->execution != execution ||
+        !sd_dart_backend_is_explicit_cpu(backend, params_backend)) return;
+    Registry& registry = state();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    current_generation->call.mark_cpu_only(registry);
+}
+#endif
+
 bool sd_dart_exit_track(void* object, void (*free_fn)(void*), int32_t stage) {
     return insert(object, free_fn, nullptr, stage);
 }
@@ -302,6 +456,9 @@ void sd_dart_exit_free(void* object) {
     }
     Registry& registry      = state();
     void (*free_fn)(void*) = nullptr;
+#if SD_DART_EXIT_ON_LINUX
+    bool gpu_work = false;
+#endif
     {
         std::unique_lock<std::mutex> lock(registry.mutex);
         if (!admit(registry, lock)) {
@@ -312,6 +469,10 @@ void sd_dart_exit_free(void* object) {
             return;
         }
         free_fn = found->second.free_fn;
+#if SD_DART_EXIT_ON_LINUX
+        gpu_work = !found->second.cpu_only;
+        begin_gpu_work(registry, gpu_work);
+#endif
         registry.objects.erase(found);
         // In the same critical section as the erase: from here on only this
         // call tells teardown that the object still needs the library.
@@ -319,6 +480,9 @@ void sd_dart_exit_free(void* object) {
     }
     free_fn(object);
     std::unique_lock<std::mutex> lock(registry.mutex);
+#if SD_DART_EXIT_ON_LINUX
+    end_gpu_work(registry, gpu_work);
+#endif
     leave_call(registry, lock, kObjectCall);
 }
 
@@ -455,6 +619,9 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
         sd_dart_log_load_rejected("ctx_out is required");
         return SD_STATUS_INVALID_ARGUMENT;
     }
+#if SD_DART_EXIT_ON_LINUX
+    sd_dart_discover_driver_for_exit();
+#endif
     sd_ctx_t* context = nullptr;
     const auto created = sd_ctx_create(options, &context);
     if (created != SD_STATUS_OK) {
@@ -505,6 +672,9 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
     if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net, record_progress)) {
         return SD_STATUS_BUSY;
     }
+#if SD_DART_EXIT_ON_LINUX
+    register_gpu_exit(true);
+#endif
     *out = owned.release();
     return SD_STATUS_OK;
 }
@@ -577,6 +747,9 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
     }
     const uint64_t before = sd_dart_log_backend_failures();
     RequiredLorasScope scope(loras_required);
+#if SD_DART_EXIT_ON_LINUX
+    GenerationAdmission admission(sd_ctx_get_dgl_ctx(context), call);
+#endif
     sd_result_t* result = nullptr;
     const auto status = with_preview
         ? sd_dart_preview_run(context, options, preview, &result, entry.record_progress)
@@ -656,6 +829,9 @@ sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upsc
         sd_dart_log_load_rejected("upscaler_out is required");
         return SD_STATUS_INVALID_ARGUMENT;
     }
+#if SD_DART_EXIT_ON_LINUX
+    sd_dart_discover_driver_for_exit();
+#endif
     sd_dart_graph_split_install();
     sd_upscaler_t* upscaler = nullptr;
     const auto created = sd_upscaler_create(options, &upscaler);
@@ -679,13 +855,20 @@ sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upsc
             upscaler, sd_dart_upscaler_progress_record, reinterpret_cast<void*>(info.id), &progress);
         if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
         if (!insert(upscaler, free_upscaler, cancel_upscaler, SD_DART_EXIT_STAGE_CONTEXT,
-                    false, false, info)) {
+                    false, false, info
+#if SD_DART_EXIT_ON_LINUX
+                    , sd_dart_upscaler_is_cpu_only(upscaler)
+#endif
+                    )) {
             return SD_STATUS_BUSY;
         }
     } catch (const std::bad_alloc&) {
         sd_dart_log_load_rejected("Cannot allocate upscaler metadata.");
         return SD_STATUS_OUT_OF_MEMORY;
     }
+#if SD_DART_EXIT_ON_LINUX
+    register_gpu_exit(true);
+#endif
     *out = owned.release();
     return SD_STATUS_OK;
 }
@@ -707,6 +890,9 @@ sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* 
             sd_dart_log_load_rejected("Upscale requires an upscaler created by the native wrapper.");
             return SD_STATUS_INVALID_ARGUMENT;
         }
+#if SD_DART_EXIT_ON_LINUX
+        if (found->second.cpu_only) call.mark_cpu_only(registry);
+#endif
         info.id = found->second.upscaler_info.id;
         if (!out || found->second.backend_failed) {
             found->second.upscaler_info = info;

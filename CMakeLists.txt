@@ -238,6 +238,10 @@ target_sources(stable-diffusion PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_upscaler_progress.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.h")
+target_include_directories(stable-diffusion PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_DL_LIBS)
+    target_link_libraries(stable-diffusion PRIVATE ${CMAKE_DL_LIBS})
+endif()
 
 # sd_dart_gpu_device_count() tells a build without a GPU backend from one
 # whose backend found no device, which ggml's registry cannot.

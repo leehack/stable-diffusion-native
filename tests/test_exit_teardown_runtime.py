@@ -79,14 +79,10 @@ SCENARIOS = ("idle", "dispose", "free-quit", "cancel", "generate-wait", "load-wa
 GENERATING_SCENARIOS = ("cancel", "generate-wait")
 # `default` lets the runtime pick its device, which is Metal where there is one.
 BACKENDS = ("default", "cpu")
-# On Linux exit() frees nothing and does not wait, so the scenarios of an exit
-# that does are left out. Added: a context that upstream's own functions
-# created and use, an exit with a call in flight, and a host whose exit handler
-# joins its worker.
-# Raw exit with live dependency-using workers is outside the host contract.
-# Keep those cases in the native probe for diagnostics, not release readiness.
+# Linux covers cooperative shutdown and guarded raw exit after driver discovery.
+LINUX_ACTIVE_SCENARIOS = ("exit-in-gpu-generation", "exit-in-gpu-load", "exit-in-gpu-upscale")
 LINUX_SCENARIOS = ("idle", "dispose", "log", "idle-untracked", "join-idle", "join-idle-late",
-                   "host-shutdown-generation", "host-shutdown-load")
+                   "host-shutdown-generation", "host-shutdown-load", *LINUX_ACTIVE_SCENARIOS)
 # Frees a hardware-GPU context from an exit handler registered before the
 # driver loaded, so after the driver's own exit handlers: outside the host
 # contract, reported on a Vulkan device and never required.
@@ -99,8 +95,9 @@ def requires_clean_exit(backend: str, scenario: str, require_vulkan: bool) -> bo
     return backend == "cpu" or (require_vulkan and scenario not in DRIVER_ORDER_SCENARIOS)
 # The status a scenario passes to exit(), where it is not 0, and what it
 # leaves in stdio's buffer when it exits with a call in flight.
-EXIT_STATUS = {"exit-status": 37}
-BUFFERED_OUTPUT = {"host-shutdown-generation": "COOPERATIVE_BUFFERED_OUTPUT",
+EXIT_STATUS = {"exit-status": 37, **dict.fromkeys(LINUX_ACTIVE_SCENARIOS, 37)}
+BUFFERED_OUTPUT = {**dict.fromkeys(LINUX_ACTIVE_SCENARIOS, "LINUX_WORK_EXIT_BUFFERED"),
+                   "host-shutdown-generation": "COOPERATIVE_BUFFERED_OUTPUT",
                    "host-shutdown-load": "COOPERATIVE_BUFFERED_OUTPUT", "exit-in-generation": "generating on", "exit-status": "generating on",
                    "exit-in-load": "loading on"}
 METAL_ABORT = "[rsets->data count] == 0"
@@ -183,29 +180,39 @@ class ExitWaitRuntimeTest(unittest.TestCase):
         subprocess.run([str(cls.binary), "make-model", str(cls.model)], check=True, timeout=600,
                        env={**os.environ, **SCENARIO_ENV})
         cls.backends = ["cpu"] + (["Vulkan0"] if "vulkan" in cls.target.accelerators else [])
+        from test_upscaler_wrapper import esrgan_shapes, write_safetensors
+
+        cls.upscaler = Path(cls.directory.name) / "esrgan.safetensors"
+        write_safetensors(cls.upscaler, esrgan_shapes())
 
     def outcome(self, scenario: str, backend: str) -> tuple[str, str]:
         """How one run ended, and its last line on stderr."""
+        model = self.model
+        size = "64"
+        if scenario == "exit-in-gpu-upscale":
+            model = self.upscaler
+        elif scenario in LINUX_ACTIVE_SCENARIOS and REAL_MODEL:
+            model = Path(REAL_MODEL)
+            size = REAL_MODEL_SIZE
         try:
             result = subprocess.run(
-                [str(self.binary), scenario, str(self.model), backend], capture_output=True,
-                text=True, timeout=600, errors="replace", env={**os.environ, **SCENARIO_ENV})
+                [str(self.binary), scenario, str(model), backend, size], capture_output=True,
+                text=True, timeout=180, errors="replace", env={**os.environ, **SCENARIO_ENV})
         except subprocess.TimeoutExpired:
             return "hung", ""
         lines = result.stderr.strip().splitlines()
         if result.returncode == EXIT_STATUS.get(scenario, 0):
             if BUFFERED_OUTPUT.get(scenario, "") in result.stdout:
-                return "clean", ""
+                if scenario in LINUX_ACTIVE_SCENARIOS and "LINUX_HOST_HANDLER" not in result.stderr:
+                    return "missed its host handler", ""
+                return "clean", lines[-1] if scenario in LINUX_ACTIVE_SCENARIOS and lines else ""
             return "lost its buffered output", ""
         ended = (signal.Signals(-result.returncode).name if result.returncode < 0
                  else f"exit code {result.returncode}")
         return ended, lines[-1][:200] if lines else ""
 
     def test_upscaler_host_shutdown(self) -> None:
-        from test_upscaler_wrapper import esrgan_shapes, write_safetensors
-
-        model = Path(self.directory.name) / "esrgan.safetensors"
-        write_safetensors(model, esrgan_shapes())
+        model = self.upscaler
         for scenario in ("upscaler-idle", "upscaler-active"):
             for attempt in range(RUNS):
                 with self.subTest(scenario=scenario, run=attempt):
@@ -251,6 +258,8 @@ class ExitWaitRuntimeTest(unittest.TestCase):
                            + (f"; last line: {detail}" if detail else "")
                            + ("; it frees during exit after the driver's exit handlers"
                               if scenario in DRIVER_ORDER_SCENARIOS and backend != "cpu" else ""))
+                if scenario in LINUX_ACTIVE_SCENARIOS:
+                    annotate("notice", message)
                 if requires_clean_exit(backend, scenario, REQUIRE_VULKAN_EXIT):
                     with self.subTest(scenario=scenario, backend=backend):
                         self.assertEqual({"clean"}, set(outcomes), message)

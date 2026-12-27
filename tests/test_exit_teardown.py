@@ -45,7 +45,12 @@ REPEATED = {"load-race": 400}
 LINUX_SCENARIOS = ("exit-preserves-host-in-generation", "exit-preserves-host-in-load",
                    "exit-preserves-host-in-query", "exit-preserves-host-in-marked-call",
                    "exit-from-own-call", "exit-after-driver-load", "exit-after-driver-query",
-                   "exit-in-fork-child", "exit-idle-after-call", "exit-host-cleanup")
+                   "exit-in-fork-child", "exit-idle-after-call", "exit-host-cleanup",
+                   "exit-refuses-new-work", "exit-stops-gpu-generation-before-driver",
+                   "exit-stops-gpu-load-before-driver", "exit-waits-for-gpu-free",
+                   "exit-does-not-wait-for-cpu-work",
+                   "exit-waits-for-gpu-parameters", "exit-waits-for-mixed-backends",
+                   "exit-wait-is-bounded")
 SANITIZER_ENV = {
     # The scenarios leave contexts and blocked threads behind on purpose.
     "ASAN_OPTIONS": "detect_leaks=0",
