@@ -76,5 +76,10 @@ request or context disposal. That next request discards variants touched by
 the failed or cancelled call, so retrying the same combination can rebuild
 its merged weights. This policy covers image generation only.
 
+Under a `max_vram` limit, unmerged base weights moved to RAM to make room for
+a LoRA merge can stay there after returning to plain generation. This is
+existing upstream behavior, does not grow with further requests, respects
+`max_ram`, and is freed on disposal.
+
 Upstream master still retains idle variants as of 2026-12-27. The consumer
 issue tracks the required behavior until an upstream report is authorized.
