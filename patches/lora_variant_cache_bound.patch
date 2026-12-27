@@ -1,0 +1,116 @@
+diff --git a/src/api/api.cpp b/src/api/api.cpp
+index 052cea2..2cac5b0 100644
+--- a/src/api/api.cpp
++++ b/src/api/api.cpp
+@@ -1,5 +1,5 @@
+ #include "api.h"
+-#include "generation.h"
++#include "api/generation.h"
+ #include "options.h"
+ #include "result.h"
+ #include "tensor.h"
+diff --git a/src/api/generation.cpp b/src/api/generation.cpp
+index c67f933..ec4217e 100644
+--- a/src/api/generation.cpp
++++ b/src/api/generation.cpp
+@@ -318,6 +318,42 @@ namespace sd::api {
+         }
+     }
+
++    template <class Keep>
++    static void evict_idle_image_loras(dgl::Context& execution, const char* phase, Keep keep) {
++        std::vector<dgl::Context::Resource> removed;
++        for (auto it = execution.resources.begin(); it != execution.resources.end();) {
++            if (!it->first.second.empty() && it->second.value.idle() && !keep(it->second)) {
++                removed.push_back(std::move(it->second));
++                it = execution.resources.erase(it);
++            } else {
++                ++it;
++            }
++        }
++        if (removed.empty())
++            return;
++        const auto count = removed.size();
++        removed.clear();
++        // Vulkan may keep freed device allocations in its reusable buffer cache.
++        for (const auto& entry : *execution.backends)
++            sd_backend_clear_buffer_cache(entry.second.get());
++        LOG_VERBOSE("DGL unloaded %zu idle LoRA variants %s image generation", count, phase);
++    }
++
++    static void finish_image_lora_cache(dgl::Context& execution, uint64_t epoch) {
++        // The last derived variant of each component is the full adapter chain.
++        std::map<dgl::Kind, uint64_t> latest;
++        for (const auto& [key, resource] : execution.resources) {
++            if (!key.second.empty() && resource.last_use > epoch) {
++                auto& recent = latest[resource.value.type().kind];
++                recent = std::max(recent, resource.last_use);
++            }
++        }
++        evict_idle_image_loras(execution, "after", [&](const auto& resource) {
++            const auto it = latest.find(resource.value.type().kind);
++            return it != latest.end() && resource.last_use == it->second;
++        });
++    }
++
+     sd_status_t generate_images(GenerationContext& context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+         GenerationRun request(context);
+         FileAccessScope access(context.execution.file_access);
+@@ -338,6 +374,23 @@ namespace sd::api {
+         if (required && !context.execution.keep_resources)
+             throw dgl::Error(SD_STATUS_UNSUPPORTED, "required LoRA validation needs a reusable context");
+
++        // GenerationRun excludes other requests on this context until the result is published.
++        std::vector<std::pair<std::string, float>> bindings;
++        for (uint32_t i = 0; i < config.image.lora_count; ++i) {
++            const auto& lora = config.image.loras[i];
++            if (lora.is_high_noise)
++                continue;
++            const std::string path = lora.path ? lora.path : "";
++            std::error_code error;
++            const auto canonical = std::filesystem::weakly_canonical(std::filesystem::u8path(path), error);
++            bindings.emplace_back(error ? path : canonical.u8string(), lora.multiplier);
++        }
++        const bool reuse = !bindings.empty() && context.image_lora_options.lock() == context.model.options &&
++                           bindings == context.image_lora_bindings;
++        evict_idle_image_loras(context.execution, "before", [&](const auto& resource) {
++            return reuse && resource.last_use <= context.image_lora_epoch;
++        });
++
+         const auto epoch = context.execution.resource_epoch;
+         LoraRefusalScope refusal(required);
+         try {
+@@ -357,6 +410,10 @@ namespace sd::api {
+         context.check_cancelled();
+         if (required)
+             check_required_loras(context.execution, epoch, config.image);
++        finish_image_lora_cache(context.execution, epoch);
++        context.image_lora_options = context.model.options;
++        context.image_lora_bindings = std::move(bindings);
++        context.image_lora_epoch    = context.execution.resource_epoch;
+         *out = result.release();
+         return SD_STATUS_OK;
+     }
+diff --git a/src/api/generation.h b/src/api/generation.h
+index 159ac4c..85ff969 100644
+--- a/src/api/generation.h
++++ b/src/api/generation.h
+@@ -5,6 +5,8 @@
+ #include <map>
+ #include <mutex>
+ #include <string>
++#include <utility>
++#include <vector>
+
+ #include "api/generation_template.h"
+ #include "api/options.h"
+@@ -34,6 +36,9 @@ namespace sd::api {
+     struct GenerationContext {
+         GenerationModel model;
+         sd_dgl_ctx_t execution;
++        std::weak_ptr<sd_opt_t> image_lora_options;
++        std::vector<std::pair<std::string, float>> image_lora_bindings;
++        uint64_t image_lora_epoch = 0;
+         std::recursive_mutex mutex;
+         bool executing = false;
+         std::atomic<sd_cancel_mode_t> cancellation{SD_CANCEL_RESET};

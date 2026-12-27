@@ -38,6 +38,7 @@ reports.
 | `gguf_tensor_info_bounds.patch` | `src/model_io/gguf_reader_ext.h`, `src/model_io/gguf_io.cpp` | Reject a GGUF tensor whose name length or dimension count exceeds the bytes left in the file before allocating for it. Without this a 32-byte file can allocate gigabytes. `gguf_io.cpp` changes only its include: a bare name finds the unpatched header beside it. [Owner #88](https://github.com/leehack/stable-diffusion-native/issues/88) tracks retirement pending the owner's upstream report. | `tests/test_gguf_tensor_info_bounds.py`, `tests/test_context_create_runtime.py` |
 | `loader_scratch_vm_allocate.patch` | `src/model_loader.cpp` | On iOS 18 the loader's per-thread read, convert and zip scratch vectors and `convert_tensor`'s buffer leave about 240 MiB in libmalloc's cache after an unload, which still counts toward the jetsam limit ([llamadart #2004](https://github.com/leehack/llamadart/issues/2004)). On Apple they come from `vm_allocate`/`vm_deallocate`; other platforms keep `std::vector`. **Patch-specific maintainer exception:** no upstream report is filed; [owner #45](https://github.com/leehack/stable-diffusion-native/issues/45) tracks retirement until one is authorized. Retire when upstream's loader no longer takes tensor-sized scratch from the heap on Apple. | `tests/test_loader_scratch_runtime.py` |
 | `lora_required_v2.patch` | Generation API, DGL model layer and LoRA adapter | Count applied tensors across cached variants and refuse required adapters that changed no compatible weight or were skipped as high-noise. Name refusals with the caller’s spelling. Retire when the upstream C API can require each adapter to apply. [Consumer #1223](https://github.com/leehack/llamadart/issues/1223). | `tests/test_lora_required_runtime.py` |
+| `lora_variant_cache_bound.patch` | `src/api/{api.cpp,generation.cpp,generation.h}` | Bound idle image LoRA variants context-wide at request boundaries ([consumer #3427](https://github.com/leehack/llamadart/issues/3427)). Retire when an unpatched pin passes the scale, subset, repeat, model replacement and cancellation controls below on CPU and the Metal and Vulkan memory and parity checks. | `tests/test_lora_variant_cache_runtime.py` |
 | `auto_fit_disk_fallback.patch` | `src/dgl/run_plan.cpp` | On Apple, move automatic GPU components to disk in reverse priority order when the plan exceeds the combined GPU and RAM budgets. Disable model read-ahead for those plans so prefetched host weights do not overlap their Metal copies. Retire when upstream accounts for the process memory limit in Metal residency or provides equivalent disk placement with bounded read-ahead ([owner #81](https://github.com/leehack/stable-diffusion-native/issues/81)). | [Physical Metal qualification](../docs/apple_auto_fit_qualification.md) |
 
 Patches touching the same source compose in declaration order. Each next
@@ -62,3 +63,23 @@ component sizes and budgets.
 
 Manifests record retained patches in `upstream.patches`. Per-target build
 info records `patchApplication.applied`.
+
+## Image LoRA cache (v0.5.0-6 wrapper rebuild)
+
+A completed image request retains only its final LoRA variant for each
+component. Repeating a completed request with the same adapter list, scales
+and context model options reuses the merged weights. A change evicts older
+idle variants before generation, and a plain image request evicts all idle
+LoRA variants. Required adapters are verified before the final cleanup.
+Failed and cancelled requests can leave variants until the next valid image
+request or context disposal. That next request discards variants touched by
+the failed or cancelled call, so retrying the same combination can rebuild
+its merged weights. This policy covers image generation only.
+
+Under a `max_vram` limit, unmerged base weights moved to RAM to make room for
+a LoRA merge can stay there after returning to plain generation. This is
+existing upstream behavior, does not grow with further requests, respects
+`max_ram`, and is freed on disposal.
+
+Upstream master still retains idle variants as of 2026-12-27. The consumer
+issue tracks the required behavior until an upstream report is authorized.
