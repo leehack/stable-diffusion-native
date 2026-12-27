@@ -342,26 +342,28 @@ What is not:
 
 #### Exit on Linux
 
-Linux, Android excepted, retains the library's owned statics through a hidden
-`__cxa_atexit` that drops their destructors. It registers no Linux wrapper exit
-handler. C exit runs normal host callbacks, dependency destructors and libc
-stream flushing: no forced `_exit`, early flush, wait, automatic free or
-late-call refusal. The host remains responsible for freeing its contexts.
+On Linux, Android excepted, owned statics stay alive until the process is
+gone. Once the GPU driver has been discovered, the wrapper registers an exit
+handler ahead of the driver's earlier handlers. It requests cancellation and
+waits for guarded GPU generation, model creation, upscaling and frees on other
+threads. The wait uses `sd_dart_exit_set_wait_ms` (15 seconds for work by
+default). CPU-only generation and upscaling do not hold it up. The handler
+frees nothing and leaves exit status, host callbacks and libc stream flushing
+to the host. Guarded work started after the handler begins returns
+`SD_STATUS_BUSY`.
 
-Before C exit, the native host stops new work, stops and joins workers, and
-shuts down its Dart isolates or Flutter engine. Await each isolate's exit and
-native finalizers; requesting a kill is insufficient. A native call in progress
-must complete before its isolate stops. Do not invoke explicit teardown before
-worker joins: it parks later guarded calls and can deadlock them.
+The first GPU discovery can still race C exit() while the driver opens, and
+the process can then crash or hang.
+Query devices before starting workers to avoid that window. Raw upstream
+calls bypass the wait. If it expires while a worker still uses the driver,
+driver teardown may race that worker.
 
-Direct C exit with live Dart isolates can abort the VM independently of this
-library ([#977](https://github.com/leehack/llamadart/issues/977)). Owned static
-retention cannot protect external GPU-driver or BLAS destructors. C exit while
-those dependency-using workers remain alive is outside this contract. A timeout
-does not establish quiescence; normal exit must wait or the host must explicitly
-choose its own abrupt termination policy. Apple automatic teardown, explicit
-teardown, Android and Windows are unchanged. musl exit behavior remains
-unqualified.
+For orderly shutdown, stop new work, join workers and shut down Dart isolates
+or the Flutter engine. Await each isolate's exit and native finalizers.
+Explicit teardown parks later guarded calls and can deadlock if it runs
+before workers join. Direct C exit() with live Dart isolates can still abort
+the VM ([#977](https://github.com/leehack/llamadart/issues/977)). The Linux wait
+does not govern BLAS or Dart VM teardown. musl remains unqualified.
 
 A context on a hardware GPU must be freed before C exit begins, or from an exit
 handler registered after the first load and generation on that device. The
@@ -374,30 +376,25 @@ from such a handler, died with SIGSEGV in 3 of 3 runs, in
 every other Linux scenario exited cleanly there. `SD_REQUIRE_VULKAN_EXIT=1`
 makes the exit tests require that on a hardware GPU.
 
-The rejected Linux candidate skipped earlier host callbacks and deadlocked
-when its unconditional `fflush(NULL)` met a worker's FILE lock that an earlier
-host callback would release. Removing only that flush lost buffered output.
-Neither behavior is part of this revision. Native preservation tests keep the
-FILE-lock scenario, earlier callback, status37 and buffered-output assertions.
-The maintained Dart runtime harness adds cooperative shutdown scenarios that
-await isolate exit before C exit. Raw exit scenarios are diagnostics and do not
-qualify the cooperative contract.
+The earlier Linux handler was removed because it skipped host callbacks via
+`_exit` and could deadlock by flushing a stream before the host handler
+released its lock. The GPU wait returns to libc for the remaining handlers
+and normal flushing. The native tests exercise those guarantees, including
+the FILE-lock case.
 
-Pre-implementation lifecycle proof in the llama.cpp owner used Dart3.13.1 /
-Linuxarm64 GCC14/glibc2.41 / stories15M CPU.60/60 cooperative model exits and
-15/15 no-model controls retained callbacks and output;15/15 raw no-model exits
-VM-aborted. This is host-lifecycle evidence, not qualification of this image
-runtime. Fresh image CPU/Metal/Vulkan runtime, sanitizers and driver qualification
-are still required on this exact revision. No prior result obtained by skipping
-host callbacks is current readiness evidence.
+The [L4 investigation](https://github.com/leehack/llamadart/issues/3411)
+reproduced driver shutdown racing Vulkan text-to-image in Dart and C++
+(3/3 each) and model loading (9/9). Stopping the worker before the driver's
+handlers ran avoided those crashes within the wait.
 
 `tests/test_exit_teardown.py` runs the registry against stand-ins for
 upstream, also under AddressSanitizer and ThreadSanitizer.
 `tests/test_exit_teardown_runtime.py` runs it against a built macOS runtime
 and a real `sd_ctx_t`, on Metal and on the CPU: the test writes a 12 MB
 PixArt model itself, so CI needs no download. Against a built Linux runtime
-(`SD_EXIT_TEARDOWN_TARGET`) the same supported scenarios must preserve host callbacks and native cleanup
-ordering on the CPU; raw exits with a call in flight remain diagnostic; what a Vulkan
+(`SD_EXIT_TEARDOWN_TARGET`) its own scenarios, exits during a load, a
+generation and an upscale among them, must preserve host callbacks and native
+cleanup ordering on the CPU; what a Vulkan
 target does on its first Vulkan device, Mesa lavapipe in CI, is reported and
 not failed. Where no Metal residency set is
 live, as on GitHub's macOS runners, an untracked context exits cleanly and the

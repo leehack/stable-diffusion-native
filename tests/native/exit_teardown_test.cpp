@@ -75,6 +75,7 @@ struct sd_dgl_ctx_t {
 
 struct sd_upscaler {
     int requests = 0;
+    sd_opt options;
 };
 
 struct sd_result {
@@ -121,6 +122,8 @@ bool generate_discarding_result(sd_ctx_t* context, const sd_img_gen_opt_t* optio
 }
 
 bool sd_dart_exit_teardown_started_for_test();
+
+std::atomic<enum ggml_backend_dev_type> test_device_type{GGML_BACKEND_DEVICE_TYPE_GPU};
 
 namespace {
 
@@ -1775,30 +1778,31 @@ int test_exit_in_flight() {
 
 #if SD_TEST_EXIT_ON_LINUX
 // The host's own exit handler, registered before the library has anything to
-// register, so it would run after it. It must not run at all once the
-// process exits with a call in flight.
+// register, so it runs after the library's handler.
 void host_handler_under_call() {
     std::printf(";host callback");
 }
 
 const int kExitStatus = 37;
+std::chrono::steady_clock::time_point exit_started;
 
 // Runs `begin_call`, which leaves a thread inside a call in flight, in a
 // child process and exits there with kExitStatus and text in stdio's buffer.
-// The child has to end with that status and that text written, without
-// reaching its own exit handler: with a call in flight exit() ends the
-// process where the library's handler runs.
+// The child has to preserve the exit status, buffered output and host handler.
 int exit_ends_process(void (*begin_call)()) {
     int out[2];
     CHECK(pipe(out) == 0);
     const pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
+        alarm(6);
         close(out[0]);
         CHECK(dup2(out[1], STDOUT_FILENO) >= 0);
         CHECK(at_exit(host_handler_under_call));
+        sd_dart_exit_set_wait_ms(200, 200);
         begin_call();
         std::printf("buffered");
+        exit_started = std::chrono::steady_clock::now();
         std::exit(kExitStatus);
     }
     close(out[1]);
@@ -1889,6 +1893,130 @@ int test_exit_from_own_call() {
 }
 
 std::atomic<int> driver_handlers_run{0};
+std::atomic<bool> driver_work_in_flight{false};
+void require_driver_idle() {
+    CHECK(!driver_work_in_flight.load());
+}
+
+void start_generation(const char* creation_backend, const char* runtime_backend,
+                      const char* params_backend, bool cancels) {
+    static sd_ctx_t* context = nullptr;
+    sd_ctx_opt_t params{};
+    params.backend = creation_backend;
+    context = create_tracked(&params);
+    CHECK(context != nullptr);
+    context->options.backend = runtime_backend;
+    context->options.params_backend = params_backend;
+    if (cancels) {
+        run_generation.store([](sd_ctx_t* ctx) {
+            driver_work_in_flight = true;
+            while (ctx->cancel.load() != SD_CANCEL_ALL) sleep_ms(1);
+            driver_work_in_flight = false;
+            return false;
+        });
+    } else {
+        run_generation.store([](sd_ctx_t*) { return stay_in_call(); });
+    }
+    std::thread([] {
+        sd_img_gen_opt_t request{};
+        generate_discarding_result(context, &request);
+    }).detach();
+    while (cancels ? !driver_work_in_flight.load() : !call_in_flight.load()) sleep_ms(1);
+}
+
+void register_driver_during_load() {
+    hold_load.store(+[] {
+        CHECK(at_exit(require_driver_idle));
+        return true;
+    });
+}
+
+int test_exit_stops_gpu_generation() {
+    return exit_ends_process(+[] {
+        register_driver_during_load();
+        start_generation("cpu", "Vulkan0", nullptr, true);
+    });
+}
+
+int test_exit_stops_gpu_load() {
+    return exit_ends_process(+[] {
+        hold_query.store(+[] { CHECK(at_exit(require_driver_idle)); });
+        CHECK(sd_dart_gpu_device_count() == 1);
+        hold_query.store(nullptr);
+        sd_dart_exit_set_wait_ms(1000, 1000);
+        hold_load.store(+[] {
+            driver_work_in_flight = true;
+            sleep_ms(150);
+            driver_work_in_flight = false;
+            return true;
+        });
+        std::thread([] {
+            sd_ctx_opt_t params{};
+            CHECK(create_tracked(&params));
+        }).detach();
+        while (!driver_work_in_flight.load()) sleep_ms(1);
+    });
+}
+
+int test_exit_waits_for_gpu_free() {
+    return exit_ends_process(+[] {
+        register_driver_during_load();
+        sd_ctx_opt_t params{};
+        static sd_ctx_t* context = create_tracked(&params);
+        CHECK(context != nullptr);
+        CHECK(sd_dart_exit_untrack(context));
+        CHECK(sd_dart_exit_track(context, +[](void*) {
+            driver_work_in_flight = true;
+            sleep_ms(100);
+            driver_work_in_flight = false;
+        }, SD_DART_EXIT_STAGE_CONTEXT));
+        std::thread([] { sd_dart_exit_free(context); }).detach();
+        while (!driver_work_in_flight.load()) sleep_ms(1);
+    });
+}
+
+void check_fast_exit() {
+    CHECK(elapsed_ms(exit_started) < 100);
+}
+
+int test_exit_does_not_wait_for_cpu_work() {
+    CHECK(exit_ends_process(+[] {
+        CHECK(at_exit(check_fast_exit));
+        test_device_type = GGML_BACKEND_DEVICE_TYPE_CPU;
+        start_generation(nullptr, nullptr, nullptr, false);
+    }) == 0);
+    return exit_ends_process(+[] {
+        CHECK(at_exit(check_fast_exit));
+        // The decision must see the configuration after a model replacement.
+        start_generation("Vulkan0", "cpu", nullptr, false);
+    });
+}
+
+int test_exit_waits_for_gpu_parameters() {
+    return exit_ends_process(+[] {
+        register_driver_during_load();
+        start_generation("cpu", "cpu", "Vulkan0", true);
+    });
+}
+
+int test_exit_waits_for_mixed_backends() {
+    return exit_ends_process(+[] {
+        register_driver_during_load();
+        start_generation("cpu", "cpu,vae=Vulkan0", nullptr, true);
+    });
+}
+
+int test_exit_wait_is_bounded() {
+    return exit_ends_process(+[] {
+        CHECK(at_exit(+[] {
+            const auto waited = elapsed_ms(exit_started);
+            CHECK(waited >= 180 && waited < 1000);
+        }));
+        sd_dart_exit_set_wait_ms(200, 200);
+        start_generation("Vulkan0", "Vulkan0", nullptr, false);
+    });
+}
+
 
 // The stand-in for what a GPU driver registers when a call first opens it.
 void driver_exit_handler() {
@@ -1981,6 +2109,14 @@ int test_exit_refuses_late_calls() {
         }
         sd_dart_exit_call_begin();
         sd_dart_exit_call_end();
+        sd_result_t* result = nullptr;
+        sd_img_gen_opt_t request{};
+        CHECK(sd_dart_generate_image_v2(context, &request, &result) == SD_STATUS_BUSY);
+        CHECK(result == nullptr);
+        sd_ctx_opt_t options{};
+        sd_ctx_t* created = nullptr;
+        CHECK(sd_dart_ctx_create_v2(&options, &created) == SD_STATUS_BUSY);
+        CHECK(created == nullptr);
         CHECK(sd_dart_exit_track(other, free_named, SD_DART_EXIT_STAGE_RESOURCE));
         CHECK(sd_dart_exit_untrack(other));
         sd_dart_exit_free(context);
@@ -2009,21 +2145,23 @@ int test_exit_in_fork_child() {
     while (!context->generating.load()) {
         sleep_ms(1);
     }
+    sd_dart_exit_set_wait_ms(200, 200);
+    const auto began = std::chrono::steady_clock::now();
     const pid_t child = fork();
     CHECK(child >= 0);
     if (child == 0) {
+        alarm(3);
         std::exit(0);
     }
     int status = -1;
     CHECK(waitpid(child, &status, 0) == child);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == kExitStatus);
+    CHECK(elapsed_ms(began) < 150);
     std::_Exit(0);
 }
 #endif
 
 }  // namespace
-
-std::atomic<enum ggml_backend_dev_type> test_device_type{GGML_BACKEND_DEVICE_TYPE_GPU};
 
 struct ggml_backend_device {
     const char* name = "MTL0";
@@ -2211,6 +2349,9 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
     *out = nullptr;
     context->cancel.store(SD_CANCEL_RESET);
     context->generating.store(true);
+#if SD_TEST_EXIT_ON_LINUX
+    sd_dart_exit_classify_generation(&context->execution, context->options.backend, context->options.params_backend);
+#endif
     bool ok = true;
     if (bool (*run)(sd_ctx_t*) = run_generation.load()) {
         ok = run(context);
@@ -2224,8 +2365,9 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
     return ok ? SD_STATUS_OK : SD_STATUS_GENERATION_FAILED;
 }
 
-sd_status_t sd_upscaler_create(const sd_upscaler_opt_t*, sd_upscaler_t** out) {
+sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* options, sd_upscaler_t** out) {
     *out = new sd_upscaler;
+    (*out)->options = *options;
     if (upscaler_creation_probe) upscaler_creation_probe(*out);
     return SD_STATUS_OK;
 }
@@ -2271,6 +2413,24 @@ void sd_cancel_generation(sd_ctx_t* sd_ctx, enum sd_cancel_mode_t mode) {
     sd_ctx->cancel.store(mode);
     sd_ctx->cancel_requests.fetch_add(1);
 }
+
+#if SD_TEST_EXIT_ON_LINUX
+bool sd_dart_upscaler_is_cpu_only(const sd_upscaler_t* upscaler) {
+    return sd_dart_backend_is_explicit_cpu(upscaler->options.backend, upscaler->options.params_backend);
+}
+
+void sd_dart_try_cancel_upscaler(sd_upscaler_t* upscaler) {
+    sd_dart_upscaler_cancel_impl(upscaler);
+}
+
+void sd_dart_try_cancel_context(sd_ctx_t* context) {
+    std::unique_lock<std::mutex> lock(context->engine_mutex, std::try_to_lock);
+    if (lock.owns_lock()) {
+        context->cancel = SD_CANCEL_ALL;
+        ++context->cancel_requests;
+    }
+}
+#endif
 
 void sd_result_free(sd_result_t* result) {
     if (result) {
@@ -2439,6 +2599,14 @@ int main(int argc, char** argv) {
         {"exit-in-fork-child", test_exit_in_fork_child},
         {"exit-idle-after-call", test_exit_idle_after_call},
         {"exit-host-cleanup", test_exit_refuses_late_calls},
+        {"exit-refuses-new-work", test_exit_refuses_late_calls},
+        {"exit-stops-gpu-generation-before-driver", test_exit_stops_gpu_generation},
+        {"exit-stops-gpu-load-before-driver", test_exit_stops_gpu_load},
+        {"exit-waits-for-gpu-free", test_exit_waits_for_gpu_free},
+        {"exit-does-not-wait-for-cpu-work", test_exit_does_not_wait_for_cpu_work},
+        {"exit-waits-for-gpu-parameters", test_exit_waits_for_gpu_parameters},
+        {"exit-waits-for-mixed-backends", test_exit_waits_for_mixed_backends},
+        {"exit-wait-is-bounded", test_exit_wait_is_bounded},
 #endif
     };
     for (const auto& candidate : scenarios) {

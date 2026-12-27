@@ -728,6 +728,94 @@ int test_exit_in_load(const char* model, const char* backend) {
     return 0;
 }
 
+#if defined(__linux__) && !defined(__ANDROID__)
+std::atomic<bool> linux_exit_work_finished{false};
+bool expect_linux_gpu_wait = false;
+std::chrono::steady_clock::time_point linux_exit_started;
+
+void check_linux_work_exit() {
+    if (expect_linux_gpu_wait) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (!linux_exit_work_finished.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(linux_exit_work_finished.load());
+    }
+    const auto duration = std::chrono::steady_clock::now() - linux_exit_started;
+    std::fprintf(stderr, "LINUX_HOST_HANDLER worker_finished=%d elapsed_ms=%lld\n",
+                 linux_exit_work_finished.load(),
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(duration).count()));
+}
+
+int test_linux_exit_in_work(const char* model, const char* backend, bool loading) {
+    const bool gpu = std::strcmp(backend, "cpu") != 0;
+    expect_linux_gpu_wait = gpu;
+    CHECK(std::atexit(check_linux_work_exit) == 0);
+    sd_dart_exit_set_wait_ms(2000, 15000);
+    if (gpu) CHECK(sd_dart_gpu_device_count() > 0);
+
+    if (loading) {
+        sd_set_log_callback([](enum sd_log_level_t, const char* text, void*) {
+            if (std::strstr(text, "weights:")) call_began.store(true);
+        }, nullptr, false);
+        std::thread([=] {
+            load(model, backend);
+            linux_exit_work_finished.store(true);
+        }).detach();
+    } else {
+        sd_ctx_t* context = load(model, backend);
+        on_progress.store([](int completed) {
+            if (completed >= 1) call_began.store(true);
+        });
+        std::thread([=] {
+            generate(context, 150);
+            linux_exit_work_finished.store(true);
+        }).detach();
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (!call_began.load()) {
+        CHECK(!linux_exit_work_finished.load() && std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    CHECK(!linux_exit_work_finished.load() || loading);
+    std::puts("LINUX_WORK_EXIT_BUFFERED");
+    linux_exit_started = std::chrono::steady_clock::now();
+    std::exit(37);
+}
+
+int test_linux_exit_in_upscale(const char* model, const char* backend) {
+    expect_linux_gpu_wait = std::strcmp(backend, "cpu") != 0;
+    CHECK(std::atexit(check_linux_work_exit) == 0);
+    sd_dart_exit_set_wait_ms(2000, 15000);
+    const auto options = image_test::upscaler_options(model, backend, 32);
+    sd_upscaler_t* upscaler = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(options.get(), &upscaler) == SD_STATUS_OK);
+
+    std::thread([upscaler] {
+        const auto request = image_test::upscale_options(256, 256);
+        sd_result_t* out = nullptr;
+        const auto status = sd_dart_upscale_v1(upscaler, request.get(), &out);
+        CHECK(status == SD_STATUS_OK || status == SD_STATUS_CANCELLED);
+        sd_result_free(out);
+        linux_exit_work_finished.store(true);
+    }).detach();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    for (;;) {
+        sd_dart_upscaler_progress_t report{};
+        if (sd_dart_upscaler_progress_read_v1(0, &report, 1, nullptr) != 0) {
+            CHECK(report.completed == 0 && report.total > 1);
+            break;
+        }
+        CHECK(!linux_exit_work_finished.load() && std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    CHECK(!linux_exit_work_finished.load());
+    std::puts("LINUX_WORK_EXIT_BUFFERED");
+    linux_exit_started = std::chrono::steady_clock::now();
+    std::exit(37);
+}
+#endif
+
 // Returns from main while another thread generates through upstream's own
 // functions, which the library does not see as a call in flight. exit() goes
 // on, the generation runs on through the rest of it, and on Linux, where
@@ -1056,6 +1144,14 @@ int main(int argc, char** argv) {
         if (scenario == "exit-in-load") {
             return test_exit_in_load(model, backend);
         }
+#if defined(__linux__) && !defined(__ANDROID__)
+        if (scenario == "exit-in-gpu-generation" || scenario == "exit-in-gpu-load") {
+            return test_linux_exit_in_work(model, backend, scenario == "exit-in-gpu-load");
+        }
+        if (scenario == "exit-in-gpu-upscale") {
+            return test_linux_exit_in_upscale(model, backend);
+        }
+#endif
         if (scenario == "generate-through-exit") {
             return test_generate_through_exit(model, backend);
         }

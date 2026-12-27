@@ -43,6 +43,9 @@ bool registry_fails = false;
 int calls_begun    = 0;
 int calls_ended    = 0;
 int memory_queries = 0;
+#if SD_DART_EXIT_ON_LINUX
+int exit_registrations = 0;
+#endif
 
 const uint64_t kGiB = 1ull << 30;
 
@@ -81,6 +84,10 @@ int test_no_backend() {
     CHECK(sd_dart_gpu_device_memory(0, nullptr) == SD_DART_GPU_INVALID_ARGUMENT);
     CHECK(status_of(-2) == SD_DART_GPU_INVALID_ARGUMENT);
     CHECK(registrations == 0 && memory_queries == 0 && calls_begun == 0);
+#if SD_DART_EXIT_ON_LINUX
+    sd_dart_discover_driver_for_exit();
+    CHECK(registrations == 0 && exit_registrations == 0);
+#endif
     return 0;
 }
 
@@ -95,6 +102,9 @@ int test_backend() {
     CHECK(status_of(-2) == SD_DART_GPU_INVALID_ARGUMENT);
     CHECK(status_of(INT32_MIN) == SD_DART_GPU_INVALID_ARGUMENT);
     CHECK(memory_queries == 0);
+#if SD_DART_EXIT_ON_LINUX
+    CHECK(exit_registrations == 0);
+#endif
 
     // GPU devices are numbered in registry order, past the devices of other
     // types, and the default is upstream's: the first discrete GPU.
@@ -106,6 +116,9 @@ int test_backend() {
         {"Meta", "several devices", GGML_BACKEND_DEVICE_TYPE_META, kGiB, kGiB},
     };
     CHECK(sd_dart_gpu_device_count() == 2);
+#if SD_DART_EXIT_ON_LINUX
+    CHECK(exit_registrations == 1);
+#endif
     sd_dart_gpu_device_memory_t memory = memory_of(0);
     CHECK(std::strcmp(memory.name, "Vulkan0") == 0 && std::strcmp(memory.description, "integrated") == 0);
     CHECK(memory.type == SD_DART_GPU_DEVICE_INTEGRATED);
@@ -170,6 +183,13 @@ int test_backend() {
         CHECK(memory.description[i] == '\0');
     }
 
+#if SD_DART_EXIT_ON_LINUX
+    // One registration serves every later query, and discovery is not repeated.
+    const int before = registrations;
+    sd_dart_discover_driver_for_exit();
+    CHECK(registrations == before && exit_registrations == 1);
+#endif
+
     // Every call that reached the registry was one that exit teardown waits
     // for, also the one whose device failed.
     CHECK(calls_begun > 0 && calls_begun == calls_ended);
@@ -232,6 +252,16 @@ size_t sd_list_devices(char* buffer, size_t buffer_size) {
     ++registrations;
     return 0;
 }
+
+#if SD_DART_EXIT_ON_LINUX
+bool sd_dart_exit_driver_is_armed() {
+    return exit_registrations > 0;
+}
+
+void sd_dart_exit_arm_discovered_driver() {
+    ++exit_registrations;
+}
+#endif
 
 SdDartStaticsCall::SdDartStaticsCall()
     : counted_(true) {

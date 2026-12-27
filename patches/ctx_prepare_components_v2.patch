@@ -1,19 +1,18 @@
 diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 --- a/src/api/generation_program.cpp
 +++ b/src/api/generation_program.cpp
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
  #include "api/generation_program.h"
 +
 +#include "api/api.h"
++#include "sd_dart_internal.h"
 
  #include <algorithm>
  #include <cmath>
-@@ -209,6 +211,33 @@
-                  {"text_options", arguments(text_options)},
-                  {"vae_loader", tae ? "load_tae" : "load_vae"},
+@@ -211,10 +214,41 @@
                   {"vae_options", arguments(vae_options)}}};
-+    }
-+
+     }
+
 +    static void prepare_components(GenerationContext& context, bool& control_net) {
 +        GenerationRun request(context);
 +        FileAccessScope access(context.execution.file_access);
@@ -39,10 +38,20 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        program.source += "}\n";
 +        request.execute_program(program);
 +        control_net = load_control_net;
-     }
-
++    }
++
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
-@@ -362,3 +391,19 @@
+         auto& model            = context.model;
+         const auto& definition = model.definition(context);
+         const auto& settings   = model.config.context;
++#if SD_DART_EXIT_ON_LINUX
++        // GenerationRun excludes model replacement while these settings are used.
++        sd_dart_exit_classify_generation(&context.execution, settings.backend, settings.params_backend);
++#endif
+         if (!supports_generation(definition, video != nullptr))
+             throw dgl::Error(SD_STATUS_UNSUPPORTED, "this model requires a video or dedicated DGL workflow");
+         const auto components = component_bindings(settings, definition);
+@@ -362,3 +396,31 @@
      }
 
  }
@@ -55,6 +64,18 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +    *params_backend = settings.params_backend && *settings.params_backend;
 +    *backend = settings.backend && *settings.backend;
 +}
++
++#if SD_DART_EXIT_ON_LINUX
++void sd_dart_try_cancel_context(sd_ctx_t* context) {
++    auto& engine = *context->engine;
++    std::unique_lock<std::recursive_mutex> lock(engine.mutex, std::try_to_lock);
++    if (!lock.owns_lock() || !engine.executing)
++        return;
++    engine.cancellation.store(SD_CANCEL_ALL);
++    if (engine.active_run)
++        engine.active_run->set_cancelled(true);
++}
++#endif
 +
 +sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* ctx, bool* control_net_out) {
 +    return sd::api::call([&] {

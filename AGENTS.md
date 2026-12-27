@@ -22,16 +22,17 @@ Guidance for coding agents working in `stable-diffusion-native`.
   runs out: 15 s while a load, a generation or a device query is in flight,
   2 s for any other call, so quitting during a large generation can delay the
   exit by up to 15 s.
-- On Linux, Android excepted, owned statics are retained without a wrapper
-  exit handler (README, "Exit on Linux"). A native host must stop/join its
-  workers and shut down Dart isolates / its Flutter engine before C exit,
-  awaiting exit notifications and native finalizers. A kill request alone is
-  insufficient. Preserve normal host callbacks and libc flushing: never
-  flush early or force `_exit` from a wrapper exit callback. Owned static
-  retention does not protect driver/BLAS destructors or a live Dart VM.
-  Changes need the native and Dart host-shutdown matrix again; raw live-isolate
-  C exit is diagnostic and outside the accepted host contract; a free from an
-  exit handler registered before the first GPU load and generation is such a case.
+- On Linux, Android excepted, retain owned statics. Once driver discovery
+  returns, C exit waits for guarded GPU work using the work wait. The handler
+  frees nothing and never parks a worker. Preserve host callbacks and libc
+  flushing: the previous handler was removed for forcing `_exit` and
+  flushing early. A host can query devices before starting workers to keep
+  the first driver discovery outside concurrent shutdown. Raw upstream work,
+  GPU work still active at the deadline, and a live Dart VM can still fault
+  during exit. For orderly shutdown, join workers and await isolate exits and
+  native finalizers. Run the native and Dart shutdown matrix for changes.
+  A GPU free from a host handler registered before the first load and
+  generation remains outside the contract.
 - An export that reads the library's statics without a tracked object, as a
   device query reads ggml's registry, is an `SdDartStaticsCall`: teardown
   returns at once when nothing is tracked, unless such a call is in flight.
