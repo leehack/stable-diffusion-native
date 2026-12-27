@@ -11,18 +11,22 @@ namespace {
 
 constexpr int kImageSize = 64;
 
+enum class CancelAt { None, Merge, Sampling };
+
 struct LogState {
     sd_ctx_t* context = nullptr;
-    std::atomic<bool> cancel_on_merge{false};
+    std::atomic<CancelAt> cancel_at{CancelAt::None};
 };
 
 void report_log(sd_log_level_t level, const char* text, void* userdata) {
     auto& state = *static_cast<LogState*>(userdata);
     if (level >= SD_LOG_VERBOSE)
         std::fputs(text, stdout);
-    if (std::strstr(text, "LoRA tensors have been applied") &&
-        state.cancel_on_merge.exchange(false)) {
-        std::puts("cancel during merge");
+    const auto cancel_at = state.cancel_at.load();
+    const bool merge = cancel_at == CancelAt::Merge && std::strstr(text, "LoRA tensors have been applied");
+    const bool sampling = cancel_at == CancelAt::Sampling && std::strstr(text, "sampling started:");
+    if ((merge || sampling) && state.cancel_at.exchange(CancelAt::None) != CancelAt::None) {
+        std::puts(merge ? "cancel during merge" : "cancel at sampling");
         sd_dart_cancel_generation(state.context, SD_CANCEL_ALL);
     }
 }
@@ -63,8 +67,8 @@ int main(int argc, char** argv) {
 
         int batch = 1;
         const char* selection = argv[i];
-        if (*selection == '!') {
-            state.cancel_on_merge.store(true);
+        if (*selection == '!' || *selection == '~') {
+            state.cancel_at.store(*selection == '!' ? CancelAt::Merge : CancelAt::Sampling);
             ++selection;
         }
         if (*selection == '*') {

@@ -67,11 +67,14 @@ info records `patchApplication.applied`.
 ## Image LoRA cache (v0.5.0-6 wrapper rebuild)
 
 A completed image request retains only its final LoRA variant for each
-component. Repeating the same adapter list, scales and context model options
-reuses the merged weights. A change evicts older idle variants before
-generation, and a plain request evicts all idle LoRA variants. Required
-adapters are verified before the final cleanup. Failed and cancelled requests
-can leave variants until the next image request or context disposal.
+component. Repeating a completed request with the same adapter list, scales
+and context model options reuses the merged weights. A change evicts older
+idle variants before generation, and a plain image request evicts all idle
+LoRA variants. Required adapters are verified before the final cleanup.
+Failed and cancelled requests can leave variants until the next valid image
+request or context disposal. That next request discards variants touched by
+the failed or cancelled call, so retrying the same combination can rebuild
+its merged weights. This policy covers image generation only.
 
 Upstream master still retains idle variants as of 2026-12-27. The consumer
 issue tracks the required behavior until an upstream report is authorized.

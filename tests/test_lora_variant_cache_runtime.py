@@ -87,7 +87,7 @@ class LoraVariantCacheRuntimeTest(unittest.TestCase):
             logs = re.split(r"^begin \d+\n", result.stdout, flags=re.MULTILINE)[1:]
             self.assertEqual(len(calls), len(logs), report)
             for i, (call, log) in enumerate(zip(calls, logs)):
-                expected = "cancelled" if call.startswith("!") else "replaced" if call == "replace" else "ok"
+                expected = "cancelled" if call.startswith(("!", "~")) else "replaced" if call == "replace" else "ok"
                 self.assertIn(f"end {i} {expected}\n", log, report)
             images = [[path.read_bytes() for path in sorted(output.parent.glob(f"image.{i}.*"))]
                       for i in range(len(calls))]
@@ -127,8 +127,9 @@ class LoraVariantCacheRuntimeTest(unittest.TestCase):
         self.assertEqual(base, count)
         self.assertEqual(plain[-1], images[-1])
         # Even an unchanged request has a different model source after replacement.
-        count, _, _ = self.run_sequence("1", "replace", "1")
+        count, logs, _ = self.run_sequence("1", "replace", "1")
         self.assertEqual(base + 2, count)
+        self.assertIn("DGL unloaded 2 idle LoRA variants before image generation", logs[2])
         count, _, _ = self.run_sequence("1", "replace", ".5+.8")
         self.assertEqual(base + 2, count)
 
@@ -150,6 +151,18 @@ class LoraVariantCacheRuntimeTest(unittest.TestCase):
                 self.assertIn(APPLIED, after)
                 self.assertEqual(base + retained, count)
                 self.assertEqual(plain[0] if next_call == "plain" else images[0], images[-1])
+
+    def test_retry_discards_variants_touched_by_a_cancelled_request(self) -> None:
+        base, _, _ = self.run_sequence("plain")
+        count, logs, images = self.run_sequence("1", "~1", "1", "1")
+        self.assertEqual(base + 2, count)
+        self.assertIn("cancel at sampling", logs[1])
+        self.assertNotIn(APPLIED, logs[1])
+        self.assertIn("DGL unloaded 2 idle LoRA variants before image generation", logs[2])
+        self.assertEqual(2, logs[2].count(APPLIED))
+        self.assertNotIn(APPLIED, logs[3])
+        self.assertEqual(images[0], images[2])
+        self.assertEqual(images[0], images[3])
 
 
 if __name__ == "__main__":
