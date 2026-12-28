@@ -150,6 +150,7 @@ sd_native_carry_patch(lora_required_v2.patch src/api/generation.cpp src/api/gene
     src/dgl/models/lora.h src/dgl/models/lora.cpp src/dgl/models/model_base.h
     src/model/adapter/lora.hpp src/model/adapter/lora_merge.cpp)
 sd_native_carry_patch(lora_variant_cache_bound.patch src/api/api.cpp src/api/generation.cpp src/api/generation.h)
+sd_native_carry_patch(eval_callback_before_alloc.patch src/core/compute_workspace.cpp src/core/execution_engine.cpp)
 if(APPLE)
     # Preserve the original source and log line numbers in non-Apple binaries.
     sd_native_carry_patch(auto_fit_disk_fallback.patch src/dgl/run_plan.cpp)
@@ -285,3 +286,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_target_properties(${probe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     endforeach()
 endif()
+
+# Probes of the runtime's compiled internals, built by their tests.
+find_package(Threads)
+foreach(probe graph_eval_callback_test)
+    add_executable(sd_${probe} EXCLUDE_FROM_ALL tests/native/${probe}.cpp $<TARGET_OBJECTS:stable-diffusion>)
+    target_include_directories(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
+    target_compile_definitions(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>")
+    target_compile_features(sd_${probe} PRIVATE cxx_std_17)
+    target_link_libraries(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,LINK_LIBRARIES>" zip)
+    set_target_properties(sd_${probe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/bin>")
+endforeach()
