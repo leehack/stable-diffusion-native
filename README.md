@@ -557,18 +557,37 @@ least the threshold. Each heavy node then runs in a command buffer of its own.
 | --- | --- |
 | `sd_dart_graph_split_set_threshold` | Sets the threshold in elements; 0 disables splitting. Callable from any thread. |
 | `sd_dart_graph_split_threshold` | The threshold in effect. |
-| `sd_dart_graph_split_cuts` | Cuts made since the process started, so a caller can tell that splitting happened. |
+| `sd_dart_graph_split_cuts` | Cuts made since the process started, including the flash attention bound's, so a caller can tell that splitting happened. |
 
 - **Default.** 2^26 elements in a Metal build for iOS, 0 elsewhere, where
-  nothing is installed.
+  nothing is installed; Vulkan has the flash attention bound below.
 - **Installation.** `sd_dart_ctx_create_v2` and `sd_dart_generate_image_v2` install
-  the callback once when the threshold is nonzero; it stays installed, and a
-  later threshold of 0 cuts nothing.
+  the callback once when the threshold is nonzero; it stays registered, and
+  graphs computed at a later threshold of 0 run without it.
 - **Conflicts.** Upstream has one such callback, so installing it replaces
   another, such as importance-matrix collection, and upstream ignores it with
   several devices.
 - **Results.** The CPU image is identical. On Metal, ending a buffer can change
   float rounding by a few 8-bit levels.
+
+#### Flash attention bound
+
+A flash attention node runs in one Vulkan submission, which at high resolutions
+lasts long enough for Windows to reset the driver
+([llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). On a
+Vulkan device the library therefore:
+
+- attends unmasked queries in pieces of at most 128 GFLOP each, and
+- for a graph whose unmasked flash attention totals 120 GFLOP or more, ends the
+  submission whenever the work since the last cut reaches that.
+
+A graph that is cut runs without ggml's kernel fusion and needs more memory,
+which the memory estimate includes. Smaller graphs, runs without flash
+attention and other backends keep their nodes and get no callback from this
+bound. A callback that other code registers replaces the cuts, not the pieces.
+Masked attention is neither split nor counted, so a large masked graph, as
+Chroma's is with its default DiT mask, can still exceed the watchdog. Tiled
+attention is counted but not split.
 
 `tests/test_graph_split_runtime.py` generates with the tiny test model at
 several thresholds on the CPU and on each GPU. Whether the split clears the
@@ -769,6 +788,9 @@ has the same `vm_allocate` code, and
 [the physical iOS comparison](docs/upstream_1236_qualification.md) passed.
 Metal builds keep the unbatched CFG guard for the
 [batch-2 GROUP_NORM defect](https://github.com/leejet/stable-diffusion.cpp/issues/2149).
+
+[FLUX.2 klein 4B](docs/flux2_klein_qualification.md) records macOS arm64
+Metal text-to-image on the published `v0.5.0-6` runtime.
 
 Earlier qualification records cover
 [1104](docs/upstream_1104_qualification.md),

@@ -1,0 +1,62 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 7ad0f0d..6435092 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -24,6 +24,13 @@ namespace sd {
+         }
+     };
+ 
++    // The scheduler needs the callback before it reserves or allocates. Without one
++    // ggml fuses extension kernel nodes and gives their intermediate tensors no
++    // memory, which running the graph node by node for a callback then reads.
++    static void set_eval_callback(ggml_backend_sched_t scheduler) {
++        ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
++    }
++
+     struct ComputeWorkspace::MeasurementScheduler {
+         ggml_backend_sched_t scheduler;
+         size_t capacity;
+@@ -147,6 +154,7 @@ namespace sd {
+         if (ensure_host_memory && !ensure_host_memory(host_bytes, false))
+             return AllocStatus::AllocFailed;
+         ggml_backend_sched_reset(scheduler_);
++        set_eval_callback(scheduler_);
+         assign_nodes(scheduler_, graph);
+         // Scheduler allocation rewrites sources. Split the execution graph only once.
+         if (!ggml_backend_sched_alloc_graph(scheduler_, graph)) {
+@@ -194,6 +202,7 @@ namespace sd {
+                 const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+                 key.insert(key.end(), bytes, bytes + sizeof(value));
+             };
++            append(sd_get_backend_eval_callback());
+             append(ggml_graph_n_nodes(graph));
+             append(ggml_graph_n_leafs(graph));
+             for (auto tensor : tensors) {
+@@ -305,6 +314,7 @@ namespace sd {
+         }
+         auto scheduler = measurement->scheduler;
+         ggml_backend_sched_reset(scheduler);
++        set_eval_callback(scheduler);
+         assign_nodes(scheduler, copy_graph);
+         std::vector<size_t> sizes(extra_backends_.size() + 2);
+         try {
+@@ -341,6 +351,7 @@ namespace sd {
+         }
+         // Outer cleanup guards must not retry a failed backend submission.
+         active_ = false;
++        ggml_backend_sched_set_eval_callback(scheduler_, nullptr, nullptr);
+         try {
+             synchronize();
+             return true;
+diff --git a/src/core/execution_engine.cpp b/src/core/execution_engine.cpp
+index b836532..7e7cbdd 100644
+--- a/src/core/execution_engine.cpp
++++ b/src/core/execution_engine.cpp
+@@ -472,7 +472,6 @@ namespace sd {
+         }
+         auto scheduler = session_.workspace_.scheduler();
+         GGML_ASSERT(scheduler != nullptr);
+-        ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
+ #ifndef SD_USE_UPSTREAM_GGML
+         struct BeforeComputeCallback {
+             ggml_backend_t backend;
