@@ -37,6 +37,9 @@ class FlashAttentionSplitTest(unittest.TestCase):
                                         text=True, timeout=600)
                 report = f"exit {result.returncode}\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}"
                 self.assertEqual(0, result.returncode, report)
+                # GitHub's virtual Mac GPU has no flash attention.
+                if device != "CPU" and result.stdout.split()[-1:] == ["UNSUPPORTED"]:
+                    self.skipTest(f"{device} has no flash attention")
                 outcome = result.stdout.split()[-2:]
                 self.assertEqual("OK", outcome[0], report)
                 # The CPU kernels always fuse the probe's group.
