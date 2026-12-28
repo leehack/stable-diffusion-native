@@ -732,6 +732,9 @@ has the same `vm_allocate` code, and
 Metal builds keep the unbatched CFG guard for the
 [batch-2 GROUP_NORM defect](https://github.com/leejet/stable-diffusion.cpp/issues/2149).
 
+[FLUX.2 klein 4B](docs/flux2_klein_qualification.md) records macOS arm64
+Metal text-to-image on the published `v0.5.0-6` runtime.
+
 Earlier qualification records cover
 [1104](docs/upstream_1104_qualification.md),
 [1017](docs/upstream_1017_qualification.md) and
