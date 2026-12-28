@@ -2312,6 +2312,14 @@ void ggml_log_set(ggml_log_callback, void*) {
 void sd_set_backend_eval_callback(sd_graph_eval_callback_t, void*) {
 }
 
+int ggml_graph_n_nodes(ggml_cgraph*) {
+    return 0;
+}
+
+ggml_tensor* ggml_graph_node(ggml_cgraph*, int) {
+    return nullptr;
+}
+
 const char* sd_get_last_error() {
     return "";
 }
