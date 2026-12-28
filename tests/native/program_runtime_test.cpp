@@ -3,7 +3,7 @@
 //        program_runtime_test files <model> <backend> (<adapter> <vision> <reason>|-)...
 //
 // `run` needs the PixArt model of `exit_teardown_runtime_test make-model`.
-//        program_runtime_test ip-adapter <sd15> <vision> <adapter> <backend> <size> <steps> <out-dir> [<bad>...]
+//        program_runtime_test ip-adapter <sd15> <vision> <adapter> <backend> <size> <steps> <out-dir> <integer-adapter> <integer-vision> [<bad>...]
 #include "image_runtime_options.h"
 
 #include <atomic>
@@ -255,8 +255,89 @@ void check_rendered_adapter_program() {
     }
     CHECK(program.find("ip_vision = load_vision_encoder(ip_vision_path)\n") != std::string::npos);
     CHECK(program.find("ip_model = ip_adapter::load(ip_adapter_path, family = \"sd1\")\n") != std::string::npos);
-    CHECK(program.find("ip_negative = ip_adapter::project(ip_model, tensor::zeros_like(ip_embedding))\n") !=
-          std::string::npos);
+    // No synthetic SD 1.x model runs this program in CI, so its conditioning is
+    // checked as text.
+    const auto apply = [](const std::string& name, const std::string& prompt) {
+        return name + " = ip_adapter::apply(encode_prompt(base_text, " + prompt +
+               ", width = width, height = height, clip_skip = -1), ip_model, ip_" + name +
+               ", strength = ip_strength)";
+    };
+    for (const auto& line : {std::string("ip_embedding = encode_vision(ip_vision, ip_reference, pooled = true)"),
+                             std::string("ip_positive = ip_adapter::project(ip_model, ip_embedding)"),
+                             std::string("ip_negative = ip_adapter::project(ip_model, tensor::zeros_like(ip_embedding))"),
+                             apply("positive", "prompt"), apply("negative", "negative_prompt")})
+        CHECK(program.find("    " + line + "\n") != std::string::npos);
+}
+
+// The plain program against a generation of the same request, changing one
+// parameter at a time. Each change has to show, or a program that ignored it
+// would pass.
+void check_parameters(sd_ctx_t* context) {
+    struct Request {
+        // A prompt that would end the program text if it were not escaped.
+        const char* prompt = "a \"quoted\" lighthouse\n}\\";
+        const char* negative = "fog";
+        const char* method = "euler";
+        const char* scheduler = "discrete";
+        double cfg = 4;
+        double eta = 0;
+        int steps = 4;  // Two steps give every scheduler the same sigmas.
+        int seed = 7;
+        int width = kSize;
+        int height = kSize;
+    };
+    const auto render = [&](const Request& request) {
+        auto options = image_test::image_options(kSize, request.steps);
+        const auto set = [&](sd_status_t status) { image_test::require(status); };
+        set(sd_opt_set_string(options.get(), "prompt", request.prompt));
+        set(sd_opt_set_string(options.get(), "negative_prompt", request.negative));
+        set(sd_opt_set_string(options.get(), "sample.method", request.method));
+        set(sd_opt_set_string(options.get(), "sample.scheduler", request.scheduler));
+        set(sd_opt_set_float(options.get(), "sample.guidance.txt_cfg", request.cfg));
+        set(sd_opt_set_float(options.get(), "sample.eta", request.eta));
+        set(sd_opt_set_int(options.get(), "seed", request.seed));
+        set(sd_opt_set_int(options.get(), "width", request.width));
+        set(sd_opt_set_int(options.get(), "height", request.height));
+        auto inputs = image_test::program_inputs(kSize, request.steps);
+        find(inputs, "prompt").string = request.prompt;
+        find(inputs, "method").string = request.method;
+        find(inputs, "scheduler").string = request.scheduler;
+        find(inputs, "cfg_scale").number = request.cfg;
+        find(inputs, "eta").number = request.eta;
+        find(inputs, "seed").integer = request.seed;
+        find(inputs, "width").integer = request.width;
+        find(inputs, "height").integer = request.height;
+        inputs.push_back({"negative_prompt", SD_DART_PROGRAM_INPUT_STRING, request.negative, 0, 0, nullptr, 0});
+        const auto expected = generate(context, options.get());
+        std::vector<uint8_t> actual;
+        CHECK(run(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, inputs, &actual) == SD_STATUS_OK);
+        CHECK(actual == expected);
+        CHECK(generate(context, options.get()) == expected);
+        return actual;
+    };
+    const Request base;
+    const auto baseline = render(base);
+    const auto changes = [&](const char* name, const Request& from, const std::vector<uint8_t>& pixels, auto&& change) {
+        Request request = from;
+        change(request);
+        std::printf("changing %s\n", name);
+        std::fflush(stdout);
+        CHECK(render(request) != pixels);
+    };
+    const auto one = [&](const char* name, auto&& change) { changes(name, base, baseline, change); };
+    one("prompt", [](Request& r) { r.prompt = "a red bicycle"; });
+    one("negative_prompt", [](Request& r) { r.negative = "a red bicycle"; });
+    one("cfg 1", [](Request& r) { r.cfg = 1; });
+    one("cfg 50", [](Request& r) { r.cfg = 50; });
+    one("method", [](Request& r) { r.method = "heun"; });
+    one("scheduler", [](Request& r) { r.scheduler = "karras"; });
+    one("steps", [](Request& r) { r.steps = 3; });
+    one("seed", [](Request& r) { r.seed = 8; });
+    one("width", [](Request& r) { r.width = 2 * kSize; });
+    one("height", [](Request& r) { r.height = 2 * kSize; });
+    Request ancestral = base;
+    ancestral.method = "euler_a";
+    changes("eta", ancestral, render(ancestral), [](Request& r) { r.eta = 1; });
 }
 
 void exercise(const char* model, const char* backend, const char* adapter, const char* vision) {
@@ -271,25 +352,7 @@ void exercise(const char* model, const char* backend, const char* adapter, const
     CHECK(model_reads(model, mark) > 0);
     mark = latest_log();
 
-    // A prompt that would end the program text if it were not escaped.
-    const char* prompt = "a \"quoted\" lighthouse\n}\\";
-    for (const double cfg : {1.0, 4.0}) {
-        auto plain = image_test::image_options(kSize, 2);
-        image_test::require(sd_opt_set_float(plain.get(), "sample.guidance.txt_cfg", cfg));
-        image_test::require(sd_opt_set_string(plain.get(), "prompt", prompt));
-        image_test::require(sd_opt_set_string(plain.get(), "negative_prompt", "fog"));
-        image_test::require(sd_opt_set_string(plain.get(), "sample.method", "euler"));
-        image_test::require(sd_opt_set_string(plain.get(), "sample.scheduler", "discrete"));
-        const auto expected = generate(context, plain.get());
-        auto inputs = image_test::program_inputs(kSize, 2);
-        find(inputs, "cfg_scale").number = cfg;
-        find(inputs, "prompt").string = prompt;
-        inputs.push_back({"negative_prompt", SD_DART_PROGRAM_INPUT_STRING, "fog", 0, 0, nullptr, 0});
-        std::vector<uint8_t> actual;
-        CHECK(run(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, inputs, &actual) == SD_STATUS_OK);
-        CHECK(actual == expected);
-        CHECK(generate(context, plain.get()) == expected);
-    }
+    check_parameters(context);
     CHECK(model_reads(model, mark) == 0);
 
     check_inputs(context, adapter, vision);
@@ -310,6 +373,19 @@ void exercise(const char* model, const char* backend, const char* adapter, const
     sd_ctx_free(untracked);
     check_context_settings(model, backend);
     CHECK(sd_dart_exit_tracked_count() == 0);
+}
+
+struct Swap {
+    std::string trigger, from, to;
+    int when;
+    std::string refused;
+    int seen = 0;
+};
+
+void swap_file(sd_log_level_t, const char* text, void* data) {
+    auto& swap = *static_cast<Swap*>(data);
+    if (std::strstr(text, swap.trigger.c_str()) && ++swap.seen == swap.when) std::filesystem::rename(swap.from, swap.to);
+    if (std::strstr(text, "is not a floating-point")) swap.refused = text;
 }
 
 // Real weights. The references are procedural patterns.
@@ -382,8 +458,30 @@ void ip_adapter(char** argv, int argc) {
     CHECK(render("blue", 1, 0.8) != first);
     CHECK(render("orange-weak", 0, 0.3) != first);
     CHECK(render("orange-again", 0, 0.8) == first);
-    std::printf("zero strength equals plain: %s\n", render("zero", 0, 0) == baseline ? "yes" : "no");
+    CHECK(render("zero", 0, 0) == baseline);
     CHECK(generate(context, plain.get()) == baseline);
+
+    // Guidance 1 keeps the positive branch and 0 the negative one, so each
+    // shows that its conditioning was adapted, by the given strength.
+    const auto rendered = [&](int32_t program, Inputs inputs, const char* method, double cfg) {
+        find(inputs, "method").string = method;
+        find(inputs, "cfg_scale").number = cfg;
+        std::vector<uint8_t> pixels;
+        CHECK(run(context, program, inputs, &pixels) == SD_STATUS_OK);
+        return pixels;
+    };
+    for (const double cfg : {1.0, 0.0}) {
+        const auto plain_pixels = rendered(SD_DART_PROGRAM_PLAIN_TXT2IMG, plain_inputs(), "euler", cfg);
+        CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0.8), "euler", cfg) != plain_pixels);
+        CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0), "euler", cfg) == plain_pixels);
+    }
+    // Another sampler, for both programs.
+    image_test::require(sd_opt_set_string(plain.get(), "sample.method", "heun"));
+    const auto heun = generate(context, plain.get());
+    CHECK(heun != baseline);
+    CHECK(rendered(SD_DART_PROGRAM_PLAIN_TXT2IMG, plain_inputs(), "heun", 7) == heun);
+    CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0.8), "heun", 7) != first);
+    image_test::require(sd_opt_set_string(plain.get(), "sample.method", "euler"));
     // Other paths to the same files are other adapters and encoders.
     for (int copy = 0; copy < 2; ++copy) {
         std::string paths[2];
@@ -433,13 +531,40 @@ void ip_adapter(char** argv, int argc) {
           }) < 10);
     CHECK(status == SD_STATUS_CANCELLED);
     sd_tensor_free(const_cast<sd_tensor_t*>(narrow));
-    for (int i = 9; i < argc; ++i) {
+    for (int i = 11; i < argc; ++i) {
         const auto status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[i], 0, 0.8));
         char error[4096]{};
         CHECK(status != SD_STATUS_OK && sd_dart_last_error(error, sizeof(error)) > 0);
         std::printf("refused %s (%d)\n", argv[i], status);
     }
     CHECK(generate(context, plain.get()) == baseline);
+
+    // A file replaced after its header was checked is refused at the load.
+    const auto written = [&](const char* name, const char* source) {
+        const std::string path = out + "/" + name;
+        std::filesystem::remove(path);
+        std::filesystem::copy_file(source, path);
+        return path;
+    };
+    for (int file = 0; file < 2; ++file) {
+        const auto vision = written("swapped-vision.safetensors", argv[3]);
+        const auto adapter = written("swapped-adapter.safetensors", argv[4]);
+        const auto replacement = written("replacement.safetensors", argv[9 + file]);
+        // The vision encoder is swapped once the program starts, and the
+        // adapter when the vision encoder is read a second time, for its load.
+        Swap swap = file ? Swap{"Executing DGL program", replacement, vision, 1}
+                         : Swap{"parse '" + vision + "'", replacement, adapter, 2};
+        sd_set_log_callback(swap_file, &swap, false);
+        auto inputs = adapted(adapter.c_str(), 0, 0.8);
+        find(inputs, "ip_vision_path").string = vision.c_str();
+        CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs) != SD_STATUS_OK);
+        sd_set_log_callback(nullptr, nullptr, false);
+        CHECK(swap.refused.find(file ? "vision encoder tensor" : "IP-Adapter tensor") != std::string::npos);
+        std::printf("refused a replaced file: %s", swap.refused.c_str());
+    }
+    for (const auto* name : {"swapped-vision.safetensors", "swapped-adapter.safetensors"})
+        std::filesystem::remove(out + "/" + name);
+
     for (const auto* reference : references)
         sd_tensor_free(const_cast<sd_tensor_t*>(reference));
     sd_dart_exit_free(context);
@@ -460,7 +585,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (std::string(argv[1]) == "ip-adapter") {
-        CHECK(argc >= 9);
+        CHECK(argc >= 11);
         ip_adapter(argv, argc);
         return 0;
     }

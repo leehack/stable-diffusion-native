@@ -9,7 +9,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
  #include "sd_dart_internal.h"
  
  #include <algorithm>
-@@ -254,8 +255,118 @@
+@@ -254,8 +255,119 @@
          program.source += "}\n";
          request.execute_program(program);
          control_net = load_control_net;
@@ -107,6 +107,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        for (const auto& [name, tensor] : spec.tensors)
 +            bind_tensor(program, name, tensor);
 +        const DartResourceRelease release{context.execution, context.execution.resource_epoch};
++        const SdDartCheckedLoads checked_loads;
 +        auto value  = request.execute_program(program);
 +        auto result = std::make_unique<sd_result_t>();
 +        append_program_image(*result, value, program.source);
@@ -128,7 +129,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
          auto& model            = context.model;
          const auto& definition = model.definition(context);
-@@ -439,3 +550,17 @@
+@@ -439,3 +551,17 @@
          return SD_STATUS_OK;
      }, SD_STATUS_LOAD_FAILED);
  }
@@ -146,3 +147,47 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        return SD_STATUS_OK;
 +    }, SD_STATUS_INVALID_ARGUMENT);
 +}
+--- a/src/dgl/models/ip_adapter.cpp
++++ b/src/dgl/models/ip_adapter.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "core/util.h"
+ #include "dgl/models/component_sources.h"
++#include "sd_dart_internal.h"
+ #include "dgl/models/dit.h"
+ #include "model/adapter/ip_adapter.hpp"
+ #include "model/diffusion/model.hpp"
+@@ -18,6 +19,11 @@
+     }
+ 
+     bool IPAdapter::build_runners() {
++        const auto refusal = sd_dart_check_loaded_weights(model_weights->loader(), false);
++        if (!refusal.empty()) {
++            LOG_ERROR("%s", refusal.c_str());
++            return false;
++        }
+         ip_adapter = std::make_shared<::IPAdapter::IPAdapterRunner>(runtime_.backend_for(), model_weights->loader().get_tensor_storage_map(), "ip_adapter", model_weights, true);
+         ip_adapter->set_attention_type(SDAttentionType::DEFAULT);
+         return runtime_.register_runner_params(runtime_.component, ip_adapter);
+--- a/src/dgl/models/vision_encoder.cpp
++++ b/src/dgl/models/vision_encoder.cpp
+@@ -5,6 +5,7 @@
+ #include "conditioning/conditioner.hpp"
+ #include "core/util.h"
+ #include "dgl/models/component_sources.h"
++#include "sd_dart_internal.h"
+ 
+ namespace sd::dgl::models {
+     VisionEncoder::VisionEncoder(std::shared_ptr<ModelManager> manager, std::shared_ptr<SDBackendPool> backends)
+@@ -16,6 +17,11 @@
+     }
+ 
+     bool VisionEncoder::build_runners() {
++        const auto refusal = sd_dart_check_loaded_weights(model_weights->loader(), true);
++        if (!refusal.empty()) {
++            LOG_ERROR("%s", refusal.c_str());
++            return false;
++        }
+         clip_vision = std::make_shared<FrozenCLIPVisionEmbedder>(runtime_.backend_for(), model_weights->loader().get_tensor_storage_map(), model_weights);
+         runtime_.configure_runner(*clip_vision);
+         return runtime_.register_runner_params(runtime_.component, clip_vision);

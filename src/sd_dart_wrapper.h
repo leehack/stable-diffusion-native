@@ -296,9 +296,10 @@ SD_API sd_status_t sd_dart_program_status_v1(int32_t program);
 // sd_dart_generate_image_v2(). Needs a context from sd_dart_ctx_create_v2().
 // Returns SD_STATUS_UNSUPPORTED for a model family the program does not take
 // and for a context with `embeddings`, which programs do not apply.
-// Model files a program names are checked before they load. The context keeps
-// the last adapter and vision encoder a run used and releases the others when
-// it ends; while switching, both are loaded.
+// Model files a program names are checked before they load, and again in the
+// header each weight load reads. The context keeps the last adapter and vision
+// encoder a run used and releases the others when it ends; while switching,
+// both are loaded.
 // Required-LoRA checks, the LoRA cache bound and previews do not apply.
 // Failure clears result_out; see sd_dart_last_error(). Blocks after teardown.
 SD_API sd_status_t sd_dart_run_image_program_v1(sd_ctx_t* ctx, int32_t program,

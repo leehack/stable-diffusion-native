@@ -28,9 +28,9 @@ bool is_float(const TensorStorage& tensor) {
            tensor.is_f8_e4m3 || tensor.is_f8_e5m2;
 }
 
-std::string check_adapter(const std::string& path, SDVersion family) {
-    ModelLoader loader;
-    if (!read_header(path, ModelComponent::IPAdapter, family, loader)) return "cannot read the IP-Adapter file";
+thread_local bool checking_loads = false;
+
+std::string check_adapter(ModelLoader& loader) {
     const auto& tensors = loader.get_tensor_storage_map();
     const std::string projection = "ip_adapter.image_proj.";
     const auto find = [&](const std::string& name, int rank) -> const TensorStorage* {
@@ -65,9 +65,7 @@ std::string check_adapter(const std::string& path, SDVersion family) {
     return layers ? "" : "the IP-Adapter file has no attention weights for this model family";
 }
 
-std::string check_vision_encoder(const std::string& path) {
-    ModelLoader loader;
-    if (!read_header(path, ModelComponent::CLIPVision, VERSION_COUNT, loader)) return "cannot read the vision encoder file";
+std::string check_vision_encoder(ModelLoader& loader) {
     for (const auto& [name, tensor] : loader.get_tensor_storage_map()) {
         // Other tensors, such as a text tower, are never loaded.
         if (!starts_with(name, "cond_stage_model.transformer.") || ends_with(name, "position_ids")) continue;
@@ -81,13 +79,27 @@ std::string check_vision_encoder(const std::string& path) {
 }  // namespace
 
 std::string sd_dart_check_ip_adapter_files(const SdDartProgram& program, int version) {
-    std::string adapter, vision;
+    std::string adapter_path, vision_path;
     for (const auto& [name, value] : program.values) {
-        if (name == "ip_adapter_path") adapter = std::get<std::string>(value);
-        if (name == "ip_vision_path") vision = std::get<std::string>(value);
+        if (name == "ip_adapter_path") adapter_path = std::get<std::string>(value);
+        if (name == "ip_vision_path") vision_path = std::get<std::string>(value);
     }
     // A pixart context gets the checks too, against an SD 1.x adapter.
     const auto family = static_cast<SDVersion>(version);
-    auto refusal      = check_adapter(adapter, sd_version_is_sd1(family) ? family : VERSION_SD1);
-    return refusal.empty() ? check_vision_encoder(vision) : refusal;
+    ModelLoader adapter, vision;
+    if (!read_header(adapter_path, ModelComponent::IPAdapter, sd_version_is_sd1(family) ? family : VERSION_SD1, adapter))
+        return "cannot read the IP-Adapter file";
+    if (auto refusal = check_adapter(adapter); !refusal.empty()) return refusal;
+    if (!read_header(vision_path, ModelComponent::CLIPVision, VERSION_COUNT, vision))
+        return "cannot read the vision encoder file";
+    return check_vision_encoder(vision);
+}
+
+SdDartCheckedLoads::SdDartCheckedLoads() { checking_loads = true; }
+SdDartCheckedLoads::~SdDartCheckedLoads() { checking_loads = false; }
+
+std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision) {
+    if (!checking_loads) return "";
+    auto& read = const_cast<ModelLoader&>(loader);  // The map getter is not const.
+    return vision ? check_vision_encoder(read) : check_adapter(read);
 }

@@ -37,6 +37,18 @@ struct SdDartProgram {
     std::vector<std::shared_ptr<sd_tensor_t>> owned;
 };
 std::string sd_dart_check_ip_adapter_files(const SdDartProgram& program, int version);
+
+class ModelLoader;
+
+// While one lives, the loaders of this thread check the header they are about
+// to read weights by, as a file can change after the check above.
+struct SdDartCheckedLoads {
+    SdDartCheckedLoads();
+    ~SdDartCheckedLoads();
+    SdDartCheckedLoads(const SdDartCheckedLoads&) = delete;
+};
+// Empty when accepted, or when no program is running.
+std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision);
 sd_status_t sd_dart_ctx_run_program_impl(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);
 sd_status_t sd_dart_program_compile_impl(const SdDartProgram& program);
 sd_status_t sd_dart_exit_run_program(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);

@@ -150,7 +150,8 @@ sd_native_carry_patch(lora_required_v2.patch src/api/generation.cpp src/api/gene
     src/dgl/models/lora.h src/dgl/models/lora.cpp src/dgl/models/model_base.h
     src/model/adapter/lora.hpp src/model/adapter/lora_merge.cpp)
 sd_native_carry_patch(lora_variant_cache_bound.patch src/api/api.cpp src/api/generation.cpp src/api/generation.h)
-sd_native_carry_patch(ctx_run_program_v1.patch src/api/generation_program.cpp)
+sd_native_carry_patch(ctx_run_program_v1.patch src/api/generation_program.cpp
+    src/dgl/models/ip_adapter.cpp src/dgl/models/vision_encoder.cpp)
 if(APPLE)
     # Preserve the original source and log line numbers in non-Apple binaries.
     sd_native_carry_patch(auto_fit_disk_fallback.patch src/dgl/run_plan.cpp)

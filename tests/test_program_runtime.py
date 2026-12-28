@@ -1,8 +1,10 @@
 """Runs the owner image programs against the built runtime and a synthetic model."""
 
+import array
 import json
 import math
 import os
+import random
 import struct
 import platform
 import subprocess
@@ -20,6 +22,9 @@ SOURCE = REPO_ROOT / "tests/native/program_runtime_test.cpp"
 MODEL_DIR = os.environ.get("SD_IP_ADAPTER_MODEL_DIR", "")
 
 
+# Ranges that keep the synthetic model's images away from all black or white.
+WEIGHT_SCALE = tuple(map(float, os.environ.get("W", "-0.1,0.1").split(",")))
+DECODER_SCALE = tuple(map(float, os.environ.get("D", "-0.05,0.05").split(",")))
 WIDTHS = {"F32": 4, "F16": 2, "BF16": 2, "I32": 4, "I64": 8}
 
 
@@ -112,14 +117,19 @@ def write_q8_gguf(path, name, columns, rows):
     path.write_bytes(header + bytes(-len(header) % 32 + rows * columns // 32 * 36))
 
 
-def unsaturate(model):
-    """Scales the decoder so that images are not all white and can differ."""
+def randomize(model):
+    """Varies the weights, so that prompts, guidance and samplers change the image."""
     data = bytearray(model.read_bytes())
     size = struct.unpack("<Q", data[:8])[0]
-    for name, tensor in json.loads(data[8:8 + size]).items():
-        if name.startswith("tae.decoder."):
-            start, end = tensor["data_offsets"]
-            data[8 + size + start:8 + size + end] = struct.pack("<f", 0.0015) * ((end - start) // 4)
+    values = random.Random(0)
+    for name, tensor in sorted(json.loads(data[8:8 + size]).items()):
+        if name == "__metadata__":
+            continue
+        start, end = tensor["data_offsets"]
+        scale = DECODER_SCALE if name.startswith("tae.decoder.") else WEIGHT_SCALE
+        count = (end - start) // 4
+        data[8 + size + start:8 + size + end] = array.array(
+            "f", (values.uniform(*scale) for _ in range(count))).tobytes()
     model.write_bytes(data)
 
 
@@ -148,7 +158,7 @@ class ProgramRuntimeTest(unittest.TestCase):
         odd.mkdir()
         cls.model = odd / "model.safetensors"
         subprocess.run([str(maker), "make-model", str(cls.model)], check=True, timeout=600)
-        unsaturate(cls.model)
+        randomize(cls.model)
 
     def run_binary(self, *args, timeout=600):
         result = subprocess.run([str(self.binary), *args], capture_output=True, text=True,
@@ -159,11 +169,13 @@ class ProgramRuntimeTest(unittest.TestCase):
     @unittest.skipUnless(MODEL_DIR, "set SD_IP_ADAPTER_MODEL_DIR to the pinned weights")
     def test_ip_adapter_on_real_weights(self):
         models = Path(MODEL_DIR)
+        file_cases(self.binary.parent)
         output = os.environ.get("SD_IP_ADAPTER_OUTPUT_DIR") or str(self.binary.parent)
         print(self.run_binary(
             "ip-adapter", str(models / "sd15.safetensors"), str(models / "clip-vit-h.safetensors"),
             str(models / "ip-adapter_sd15.safetensors"), os.environ.get("SD_IP_ADAPTER_BACKEND", "cpu"),
             os.environ.get("SD_IP_ADAPTER_SIZE", "256"), os.environ.get("SD_IP_ADAPTER_STEPS", "4"), output,
+            str(self.binary.parent / "integer-key.safetensors"), str(self.binary.parent / "vision-key-I32.safetensors"),
             *(str(path) for path, _ in bad_adapters(self.binary.parent)), timeout=3600), flush=True)
 
     def test_every_program_compiles(self):
