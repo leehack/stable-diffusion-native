@@ -186,6 +186,16 @@ int generate(sd_ctx_t* context, int steps, bool guarded = true) {
     return count;
 }
 
+// As generate(), through the plain owner program.
+void run_program(sd_ctx_t* context, int steps) {
+    const sd_progress_options_t progress{};
+    image_test::require(sd_ctx_set_progress_callback(context, collect_progress, nullptr, &progress));
+    const auto inputs = image_test::program_inputs(image_size, steps);
+    sd_result_t* result = nullptr;
+    sd_dart_run_image_program_v1(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, inputs.data(), inputs.size(), &result);
+    sd_result_free(result);
+}
+
 using Tensors = std::map<std::string, std::vector<int64_t>>;
 
 bool write_model(const char* path, const Tensors& tensors) {
@@ -477,7 +487,8 @@ std::atomic<int> steps_after_release{0};
 
 // A generation in flight when the process exits: teardown cancels it, waits
 // for it to end and then frees the context it ran on.
-int test_generate_wait(const char* model, const char* backend) {
+int test_generate_wait(const char* model, const char* backend, bool program = false) {
+    static bool run_as_program = program;
     witness.failure.store([]() -> const char* {
         if (!released.load()) {
             return "teardown did not wait for the generation";
@@ -506,7 +517,11 @@ int test_generate_wait(const char* model, const char* backend) {
         released.store(true);
     });
     std::thread([] {
-        generate(context, 40);
+        if (run_as_program) {
+            run_program(context, 40);
+        } else {
+            generate(context, 40);
+        }
         std::fprintf(stderr, "a call in flight returned after teardown\n");
         std::_Exit(1);
     }).detach();
@@ -1119,6 +1134,9 @@ int main(int argc, char** argv) {
         }
         if (scenario == "generate-wait") {
             return test_generate_wait(model, backend);
+        }
+        if (scenario == "program-wait") {
+            return test_generate_wait(model, backend, true);
         }
         if (scenario == "free-quit") {
             return test_free_quit(model, backend);

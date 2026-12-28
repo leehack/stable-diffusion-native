@@ -154,6 +154,27 @@ generation. The drop count includes skipped, invalid, and unread replaced
 frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
 can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
 
+### Image programs
+
+`sd_dart_run_image_program_v1()` runs one of a fixed set of embedded DGL
+programs on a loaded context's own components, so a feature the image options
+cannot express needs no second copy of the model. The caller picks a program
+and names typed inputs; no program text or loader argument crosses the API.
+`sd_dart_wrapper.h` lists each program's inputs.
+
+| Program | Model families |
+| --- | --- |
+| `SD_DART_PROGRAM_PLAIN_TXT2IMG` | `sd1`, `pixart` |
+| `SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG` | `sd1` |
+
+A run has the progress, cancellation, busy refusal, exit wait, failure state
+and result ownership of `sd_dart_generate_image_v2()`. Context LoRA options,
+prompt `<image:>` references, tiling, circular axes and previews do not apply.
+`sd_dart_program_status_v1()` compiles a program without loading a model;
+check it before offering the feature. The plain program returns the same
+pixels as a generation with the same request, which catches upstream drift.
+A context with a `sampler_rng_type` other than its `rng_type` is refused.
+
 ### Image upscaling
 
 | Function | Behavior |

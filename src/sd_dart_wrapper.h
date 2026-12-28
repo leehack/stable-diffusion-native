@@ -243,6 +243,63 @@ SD_API sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* ctx,
                                                            const sd_img_gen_opt_t* options,
                                                            sd_result_t** result_out);
 
+// Owner programs
+//
+// A fixed set of embedded DGL programs that run on a loaded context's own
+// components. The caller chooses a program and names its inputs; it supplies
+// no program text.
+enum sd_dart_program_t {
+    // Text to image as sd_generate_image() does it for a plain request.
+    // Model families sd1 and pixart.
+    SD_DART_PROGRAM_PLAIN_TXT2IMG = 0,
+    // IP-Adapter image-prompt conditioning, model family sd1.
+    SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG = 1,
+};
+
+enum sd_dart_program_input_kind_t {
+    SD_DART_PROGRAM_INPUT_STRING = 0,
+    SD_DART_PROGRAM_INPUT_INT = 1,
+    SD_DART_PROGRAM_INPUT_FLOAT = 2,
+    SD_DART_PROGRAM_INPUT_TENSOR = 3,
+};
+
+// One named input. Only the field of its kind is read: `string`, `integer`,
+// `number`, or `tensors[0]` with a `tensor_count` of 1. The call copies
+// strings and retains tensors.
+typedef struct {
+    const char* name;
+    int32_t kind;  // sd_dart_program_input_kind_t
+    const char* string;
+    int64_t integer;
+    double number;
+    const sd_tensor_t* const* tensors;
+    size_t tensor_count;
+} sd_dart_program_input_t;
+
+// Every program requires prompt (string), width and height (int, 64 to 4096,
+// multiples of what the model needs), steps (int, 1 to 200), seed (int, 0 or
+// more), cfg_scale (float, 0 to 100), method and scheduler (string) and eta
+// (float, 0 to 100). negative_prompt (string) is optional. The IP-Adapter
+// program also requires ip_vision_path and ip_adapter_path (string),
+// ip_reference (U8 RGB tensor [3, width, height], each side at most 4096) and
+// ip_strength (float, 0 to 2).
+
+// SD_STATUS_OK when the program compiles on this runtime,
+// SD_STATUS_INVALID_ARGUMENT for an unknown id. Loads no model. Blocks after
+// teardown.
+SD_API sd_status_t sd_dart_program_status_v1(int32_t program);
+
+// Runs a program inside a tracked call, with the progress, cancellation, busy
+// refusal, exit wait, failure state and result ownership of
+// sd_dart_generate_image_v2(). Needs a context from
+// sd_dart_ctx_create_v2() or sd_dart_ctx_create_intrinsic_tiny_v2().
+// Returns SD_STATUS_UNSUPPORTED for a model family the program does not take.
+// Required-LoRA checks, the LoRA cache bound and previews do not apply.
+// Failure clears result_out; see sd_dart_last_error(). Blocks after teardown.
+SD_API sd_status_t sd_dart_run_image_program_v1(sd_ctx_t* ctx, int32_t program,
+                                               const sd_dart_program_input_t* inputs, size_t input_count,
+                                               sd_result_t** result_out);
+
 enum sd_dart_preview_mode_t {
     SD_DART_PREVIEW_MODE_PROJ = 1,
 };

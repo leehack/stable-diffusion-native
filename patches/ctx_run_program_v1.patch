@@ -1,0 +1,107 @@
+diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
+--- a/src/api/generation_program.cpp
++++ b/src/api/generation_program.cpp
+@@ -1,6 +1,7 @@
+ #include "api/generation_program.h"
+ 
+ #include "api/api.h"
++#include "api/result.h"
+ #include "sd_dart_internal.h"
+ 
+ #include <algorithm>
+@@ -254,8 +255,77 @@
+         program.source += "}\n";
+         request.execute_program(program);
+         control_net = load_control_net;
++    }
++
++    // Renders an owner program with the same loads as prepare_components(), so
++    // the context's components are reused.
++    static GenerationProgram dart_program(const ContextConfig& settings, const ModelDefinition& definition, const SdDartProgram& spec) {
++        const auto components = component_bindings(settings, definition);
++        const auto& fields    = components.fields;
++        if (settings.sampler_rng_type != RNG_TYPE_COUNT && settings.sampler_rng_type != settings.rng_type)
++            throw dgl::Error(SD_STATUS_UNSUPPORTED, "programs do not support a separate sampler_rng_type");
++        auto values          = components.values;
++        values["prediction"] = settings.prediction == PREDICTION_COUNT ? "auto" : sd_prediction_name(settings.prediction);
++        values["rng_type"]   = sd_rng_type_name(settings.rng_type);
++        for (const auto& [name, value] : spec.values)
++            std::visit([&](const auto& item) { values[name] = item; }, value);
++        std::string parameters, loads;
++        for (const auto& [name, tensor] : spec.tensors)
++            parameters += (parameters.empty() ? "" : ", ") + name;
++        for (const auto& resource : spec.resources) {
++            auto options = loader_options(settings, resource.vision ? SDBackendModule::CLIP_VISION : SDBackendModule::DIFFUSION, definition);
++            if (resource.vision)
++                options.erase("family");
++            loads += std::string("    ") + resource.variable + " = " + resource.loader + "(" + resource.path_variable + arguments(options) + ")\n";
++        }
++        GenerationProgram program;
++        program.source = "# version: 0.0.0\n\nvar {\n" + variables(values) + "}\n\n";
++        program.source += std::string("fn to_vae_latents(vae, latent) {\n    return ") +
++                          (sd_version_is_unet(definition.version) ? "unet_to_vae_latents" : "dit_to_vae_latents") +
++                          "(vae, latent)\n}\n\nfn main(" + parameters + ") {\n";
++        program.source += "    base_model = " + fields.at("model_loader") + "(model_path" + fields.at("model_options") + ")\n";
++        program.source += "    base_text = load_text_encoder(text_path" + fields.at("text_options") + ")\n";
++        program.source += "    vae = " + fields.at("vae_loader") + "(vae_path" + fields.at("vae_options") + ")\n";
++        program.source += loads + spec.body + "}\n";
++        return program;
++    }
++
++    static void run_dart_program(GenerationContext& context, const SdDartProgram& spec, sd_result_t** out) {
++        GenerationRun request(context);
++        FileAccessScope access(context.execution.file_access);
++        const auto& definition = context.model.definition(context);
++        const auto& settings   = context.model.config.context;
++#if SD_DART_EXIT_ON_LINUX
++        sd_dart_exit_classify_generation(&context.execution, settings.backend, settings.params_backend);
++#endif
++        if (!spec.invalid.empty())
++            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, spec.invalid);
++        if (std::find(spec.families.begin(), spec.families.end(), definition.id) == spec.families.end())
++            throw dgl::Error(SD_STATUS_UNSUPPORTED, "the program does not support this model family: " + std::string(definition.id));
++        const int multiple = sd::vae::spatial_scale(definition.version) * definition.geometry.diffusion_down_factor;
++        for (const auto& [name, value] : spec.values)
++            if ((name == "width" || name == "height") && std::get<int64_t>(value) % multiple)
++                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, name + " must be a multiple of " + std::to_string(multiple));
++        auto program = dart_program(settings, definition, spec);
++        for (const auto& [name, tensor] : spec.tensors)
++            bind_tensor(program, name, tensor);
++        auto value  = request.execute_program(program);
++        auto result = std::make_unique<sd_result_t>();
++        append_program_image(*result, value, program.source);
++        context.check_cancelled();
++        *out = result.release();
+     }
+ 
++    static void compile_dart_program(const SdDartProgram& spec) {
++        ContextConfig settings;
++        settings.model_path = "model";
++        ModelDefinition definition;
++        definition.id      = "sd1";
++        definition.version = VERSION_SD1;
++        const auto program = dart_program(settings, definition, spec);
++        dgl::compile(program.source, dgl::operations(), !spec.tensors.empty());
++    }
++
+     static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
+         auto& model            = context.model;
+         const auto& definition = model.definition(context);
+@@ -439,3 +509,17 @@
+         return SD_STATUS_OK;
+     }, SD_STATUS_LOAD_FAILED);
+ }
++
++sd_status_t sd_dart_ctx_run_program_impl(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out) {
++    return sd::api::call([&] {
++        sd::api::run_dart_program(*ctx->engine, program, out);
++        return SD_STATUS_OK;
++    }, SD_STATUS_GENERATION_FAILED);
++}
++
++sd_status_t sd_dart_program_compile_impl(const SdDartProgram& program) {
++    return sd::api::call([&] {
++        sd::api::compile_dart_program(program);
++        return SD_STATUS_OK;
++    }, SD_STATUS_INVALID_ARGUMENT);
++}
