@@ -5,7 +5,8 @@
 //        flash_attention_split_test <device>
 //
 // Prints `OK fused|unfused cuts` on success, where the first word says whether
-// the device has a fusion kernel to keep.
+// the device has a fusion kernel to keep, or `UNSUPPORTED` for a device without
+// flash attention, which the runtime never gives such a node.
 
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
@@ -151,7 +152,21 @@ void check_pieces(Runner& runner, int64_t queries, uint64_t bound, const std::ve
         require(split.nodes == whole.nodes, name + ": nodes added without a split");
 }
 
+bool supports_flash_attention(ggml_backend_t backend) {
+    ggml_context* ctx = ggml_init({ggml_tensor_overhead() * 8, nullptr, true});
+    require(ctx != nullptr, "context");
+    auto q  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, kDim / kHeads, 200, kHeads, 1);
+    auto kv = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kDim / kHeads, kKeys, kHeads, 1);
+    const bool supported = ggml_backend_supports_op(backend, ggml_flash_attn_ext(ctx, q, kv, kv, nullptr, 1.f, 0.f, 0.f));
+    ggml_free(ctx);
+    return supported;
+}
+
 int check(ggml_backend_t backend) {
+    if (!supports_flash_attention(backend)) {
+        std::puts("UNSUPPORTED");
+        return 0;
+    }
     Runner runner(backend);
     // Whole multiples of 64 rows, then an uneven remainder.
     check_pieces(runner, 200, 64 * kRow, {64, 64, 64, 8});
