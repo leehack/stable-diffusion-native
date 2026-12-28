@@ -1,5 +1,6 @@
 // Usage: program_runtime_test status
-//        program_runtime_test run <model> <backend>
+//        program_runtime_test run <model> <backend> <adapter> <vision>
+//        program_runtime_test files <model> <backend> (<adapter> <vision> <reason>|-)...
 //
 // `run` needs the PixArt model of `exit_teardown_runtime_test make-model`.
 //        program_runtime_test ip-adapter <sd15> <vision> <adapter> <backend> <size> <steps> <out-dir> [<bad>...]
@@ -7,8 +8,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <string>
 #include <thread>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 
 #define CHECK(condition)                                                                        \
     do {                                                                                        \
@@ -55,6 +60,18 @@ std::vector<uint8_t> generate(sd_ctx_t* context, const sd_opt_t* options) {
     return pixels_of(out);
 }
 
+// Process memory, including Metal buffers. 0 where it is not measured.
+double footprint_gib() {
+#ifdef __APPLE__
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    CHECK(task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS);
+    return static_cast<double>(info.phys_footprint) / (1 << 30);
+#else
+    return 0;
+#endif
+}
+
 // Upstream reads a model file's header each time it loads a component from it.
 int model_reads(const char* model, uint64_t after) {
     char text[SD_DART_LOG_TEXT_SIZE];
@@ -85,7 +102,16 @@ void expect_refused(sd_ctx_t* context, const Inputs& inputs, sd_status_t status,
     }
 }
 
-void check_inputs(sd_ctx_t* context) {
+Inputs adapter_inputs(const char* adapter, const char* vision, const sd_tensor_t* const* reference) {
+    auto inputs = image_test::program_inputs(kSize, 2);
+    inputs.push_back({"ip_vision_path", SD_DART_PROGRAM_INPUT_STRING, vision, 0, 0, nullptr, 0});
+    inputs.push_back({"ip_adapter_path", SD_DART_PROGRAM_INPUT_STRING, adapter, 0, 0, nullptr, 0});
+    inputs.push_back({"ip_reference", SD_DART_PROGRAM_INPUT_TENSOR, nullptr, 0, 0, reference, 1});
+    inputs.push_back({"ip_strength", SD_DART_PROGRAM_INPUT_FLOAT, nullptr, 0, 1, nullptr, 0});
+    return inputs;
+}
+
+void check_inputs(sd_ctx_t* context, const char* adapter, const char* vision) {
     const auto base = image_test::program_inputs(kSize, 2);
     auto inputs = base;
     inputs.push_back({"script", SD_DART_PROGRAM_INPUT_STRING, "x", 0, 0, nullptr, 0});
@@ -117,13 +143,16 @@ void check_inputs(sd_ctx_t* context) {
     const uint8_t pixels[3 * 8 * 8]{};
     const int64_t shape[]{3, 8, 8};
     const sd_tensor_t* image = sd_tensor_create(SD_TENSOR_U8, 3, shape, pixels, sizeof(pixels));
-    inputs = base;
-    inputs.push_back({"ip_vision_path", SD_DART_PROGRAM_INPUT_STRING, "v.safetensors", 0, 0, nullptr, 0});
-    inputs.push_back({"ip_adapter_path", SD_DART_PROGRAM_INPUT_STRING, "a.safetensors", 0, 0, nullptr, 0});
-    inputs.push_back({"ip_reference", SD_DART_PROGRAM_INPUT_TENSOR, nullptr, 0, 0, &image, 1});
-    inputs.push_back({"ip_strength", SD_DART_PROGRAM_INPUT_FLOAT, nullptr, 0, 1, nullptr, 0});
+    inputs = adapter_inputs(adapter, vision, &image);
     expect_refused(context, inputs, SD_STATUS_UNSUPPORTED, "model family: pixart",
                    SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
+    const float values[3 * 8 * 8]{};
+    const sd_tensor_t* floats = sd_tensor_create(SD_TENSOR_F32, 3, shape, values, sizeof(values));
+    find(inputs, "ip_reference").tensors = &floats;
+    expect_refused(context, inputs, SD_STATUS_INVALID_ARGUMENT, "one U8 RGB image",
+                   SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
+    sd_tensor_free(const_cast<sd_tensor_t*>(floats));
+    find(inputs, "ip_reference").tensors = &image;
     find(inputs, "ip_reference").tensor_count = 0;
     expect_refused(context, inputs, SD_STATUS_INVALID_ARGUMENT, "one U8 RGB image",
                    SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
@@ -153,7 +182,84 @@ void while_sampling(sd_ctx_t* context, During&& during) {
     CHECK(status == SD_STATUS_CANCELLED);
 }
 
-void exercise(const char* model, const char* backend) {
+// Context settings a program takes from the context, or refuses.
+void check_context_settings(const char* model, const char* backend) {
+    const auto load = [](const sd_opt_t* options) {
+        sd_ctx_t* context = nullptr;
+        CHECK(sd_dart_ctx_create_v2(options, &context) == SD_STATUS_OK);
+        return context;
+    };
+    for (const auto& [key, value] : {std::pair<const char*, const char*>{"rng_type", "cpu"}, {"prediction", "v"}}) {
+        auto options = image_test::context_options(model, backend, true);
+        image_test::require(sd_opt_set_string(options.get(), key, value));
+        sd_ctx_t* context = load(options.get());
+        auto plain = image_test::image_options(kSize, 2);
+        image_test::require(sd_opt_set_string(plain.get(), "sample.method", "euler"));
+        image_test::require(sd_opt_set_string(plain.get(), "sample.scheduler", "discrete"));
+        std::vector<uint8_t> actual;
+        CHECK(run(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, image_test::program_inputs(kSize, 2), &actual) ==
+              SD_STATUS_OK);
+        const auto expected = generate(context, plain.get());
+        CHECK(actual == expected);
+        sd_dart_exit_free(context);
+        // The setting has to show, or ignoring it would pass.
+        auto defaults = image_test::context_options(model, backend, true);
+        context       = load(defaults.get());
+        CHECK(generate(context, plain.get()) != expected);
+        sd_dart_exit_free(context);
+    }
+    auto options = image_test::context_options(model, backend, true);
+    image_test::require(sd_opt_set_string(options.get(), "sampler_rng_type", "cpu"));
+    sd_ctx_t* context = load(options.get());
+    expect_refused(context, image_test::program_inputs(kSize, 1), SD_STATUS_UNSUPPORTED, "sampler_rng_type");
+    sd_dart_exit_free(context);
+
+    options = image_test::context_options(model, backend, true);
+    const sd_embedding_t embedding{"lighthouse", model};
+    image_test::require(sd_opt_set_embeddings(options.get(), "embeddings", &embedding, 1));
+    context = load(options.get());
+    expect_refused(context, image_test::program_inputs(kSize, 1), SD_STATUS_UNSUPPORTED, "context embeddings");
+    sd_dart_exit_free(context);
+}
+
+// The files are checked before the family, so a PixArt context shows whether
+// they were accepted.
+void check_files(char** argv, int argc) {
+    auto options = image_test::context_options(argv[2], argv[3], true);
+    sd_ctx_t* context = nullptr;
+    CHECK(sd_dart_ctx_create_v2(options.get(), &context) == SD_STATUS_OK);
+    const uint8_t pixels[3 * 8 * 8]{};
+    const int64_t shape[]{3, 8, 8};
+    const sd_tensor_t* image = sd_tensor_create(SD_TENSOR_U8, 3, shape, pixels, sizeof(pixels));
+    for (int i = 4; i + 2 < argc; i += 3) {
+        const bool accepted = std::strcmp(argv[i + 2], "-") == 0;
+        std::printf("%s %s\n", argv[i], argv[i + 1]);
+        std::fflush(stdout);
+        expect_refused(context, adapter_inputs(argv[i], argv[i + 1], &image),
+                       accepted ? SD_STATUS_UNSUPPORTED : SD_STATUS_LOAD_FAILED,
+                       accepted ? "model family: pixart" : argv[i + 2],
+                       SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
+    }
+    sd_tensor_free(const_cast<sd_tensor_t*>(image));
+    sd_dart_exit_free(context);
+}
+
+// The program text decides what a run on real weights loads and conditions on.
+void check_rendered_adapter_program() {
+    char text[SD_DART_LOG_TEXT_SIZE];
+    uint64_t after = 0;
+    std::string program;
+    while (const uint64_t next = sd_dart_log_read(after, text, sizeof(text), nullptr, nullptr)) {
+        if (std::strstr(text, "Checking DGL program") && std::strstr(text, "ip_adapter::load")) program = text;
+        after = next;
+    }
+    CHECK(program.find("ip_vision = load_vision_encoder(ip_vision_path)\n") != std::string::npos);
+    CHECK(program.find("ip_model = ip_adapter::load(ip_adapter_path, family = \"sd1\")\n") != std::string::npos);
+    CHECK(program.find("ip_negative = ip_adapter::project(ip_model, tensor::zeros_like(ip_embedding))\n") !=
+          std::string::npos);
+}
+
+void exercise(const char* model, const char* backend, const char* adapter, const char* vision) {
     sd_dart_log_enable();
     sd_dart_log_set_level(SD_LOG_VERBOSE);
     sd_dart_progress_enable();
@@ -186,7 +292,7 @@ void exercise(const char* model, const char* backend) {
     }
     CHECK(model_reads(model, mark) == 0);
 
-    check_inputs(context);
+    check_inputs(context, adapter, vision);
 
     while_sampling(context, [&] {
         sd_result_t* out = nullptr;
@@ -202,6 +308,7 @@ void exercise(const char* model, const char* backend) {
     expect_refused(untracked, image_test::program_inputs(kSize, 1), SD_STATUS_INVALID_ARGUMENT,
                    "created by the native wrapper");
     sd_ctx_free(untracked);
+    check_context_settings(model, backend);
     CHECK(sd_dart_exit_tracked_count() == 0);
 }
 
@@ -267,13 +374,65 @@ void ip_adapter(char** argv, int argc) {
         std::fclose(file);
         return pixels;
     };
+    std::printf("memory after plain runs: %.2f GiB\n", footprint_gib());
     const auto first = render("orange", 0, 0.8);
+    const double one_adapter = footprint_gib();
+    std::printf("memory after one adapter and encoder: %.2f GiB\n", one_adapter);
     CHECK(first != baseline);
     CHECK(render("blue", 1, 0.8) != first);
     CHECK(render("orange-weak", 0, 0.3) != first);
     CHECK(render("orange-again", 0, 0.8) == first);
     std::printf("zero strength equals plain: %s\n", render("zero", 0, 0) == baseline ? "yes" : "no");
     CHECK(generate(context, plain.get()) == baseline);
+    // Other paths to the same files are other adapters and encoders.
+    for (int copy = 0; copy < 2; ++copy) {
+        std::string paths[2];
+        for (int file = 0; file < 2; ++file) {
+            paths[file] = out + "/copy" + std::to_string(copy) + (file ? "-adapter" : "-vision") + ".safetensors";
+            std::filesystem::remove(paths[file]);
+            // Hard links, as symlinks resolve to one cache entry.
+            std::error_code error;
+            std::filesystem::create_hard_link(argv[3 + file], paths[file], error);
+            if (error) std::filesystem::copy_file(argv[3 + file], paths[file]);
+        }
+        auto inputs = adapted(paths[1].c_str(), 0, 0.8);
+        find(inputs, "ip_vision_path").string = paths[0].c_str();
+        std::vector<uint8_t> pixels;
+        CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs, &pixels) == SD_STATUS_OK);
+        CHECK(pixels == first);
+        std::printf("memory after %d more: %.2f GiB\n", copy + 1, footprint_gib());
+        for (const auto& path : paths) std::filesystem::remove(path);
+    }
+    CHECK(footprint_gib() < one_adapter + 1);
+
+    // A reference of one row: cropped before the resize, so fast to cancel.
+    const std::vector<uint8_t> row(3 * 4096, 128);
+    const int64_t thin[]{3, 1, 4096};
+    const sd_tensor_t* narrow = sd_tensor_create(SD_TENSOR_U8, 3, thin, row.data(), row.size());
+    auto extreme = adapted(argv[4], 0, 0.8);
+    find(extreme, "ip_reference").tensors = &narrow;
+    const auto timed = [](const char* name, const auto& action) {
+        const auto started = std::chrono::steady_clock::now();
+        action();
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::printf("%s %.1f s\n", name, seconds);
+        return seconds;
+    };
+    timed("1x4096 reference", [&] { CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, extreme) == SD_STATUS_OK); });
+    std::atomic<bool> done{false};
+    sd_status_t status = SD_STATUS_OK;
+    std::thread worker([&] {
+        status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, extreme);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!done);
+    CHECK(timed("1x4096 cancel", [&] {
+              sd_dart_cancel_generation(context, SD_CANCEL_ALL);
+              worker.join();
+          }) < 10);
+    CHECK(status == SD_STATUS_CANCELLED);
+    sd_tensor_free(const_cast<sd_tensor_t*>(narrow));
     for (int i = 9; i < argc; ++i) {
         const auto status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[i], 0, 0.8));
         char error[4096]{};
@@ -292,9 +451,12 @@ void ip_adapter(char** argv, int argc) {
 int main(int argc, char** argv) {
     CHECK(argc >= 2);
     if (std::string(argv[1]) == "status") {
+        sd_dart_log_enable();
+        sd_dart_log_set_level(SD_LOG_DEBUG);
         CHECK(sd_dart_program_status_v1(SD_DART_PROGRAM_PLAIN_TXT2IMG) == SD_STATUS_OK);
         CHECK(sd_dart_program_status_v1(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG) == SD_STATUS_OK);
         CHECK(sd_dart_program_status_v1(99) == SD_STATUS_INVALID_ARGUMENT);
+        check_rendered_adapter_program();
         return 0;
     }
     if (std::string(argv[1]) == "ip-adapter") {
@@ -302,6 +464,11 @@ int main(int argc, char** argv) {
         ip_adapter(argv, argc);
         return 0;
     }
-    CHECK(argc == 4);
-    exercise(argv[2], argv[3]);
+    if (std::string(argv[1]) == "files") {
+        CHECK(argc >= 7);
+        check_files(argv, argc);
+        return 0;
+    }
+    CHECK(argc == 6);
+    exercise(argv[2], argv[3], argv[4], argv[5]);
 }

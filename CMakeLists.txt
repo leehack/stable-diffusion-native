@@ -238,6 +238,7 @@ target_sources(stable-diffusion PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_log.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_preview.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_program.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_program_files.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_upscaler_progress.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.h")

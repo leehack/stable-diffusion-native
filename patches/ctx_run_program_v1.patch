@@ -9,7 +9,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
  #include "sd_dart_internal.h"
  
  #include <algorithm>
-@@ -254,8 +255,77 @@
+@@ -254,8 +255,118 @@
          program.source += "}\n";
          request.execute_program(program);
          control_net = load_control_net;
@@ -46,7 +46,39 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        program.source += "    vae = " + fields.at("vae_loader") + "(vae_path" + fields.at("vae_options") + ")\n";
 +        program.source += loads + spec.body + "}\n";
 +        return program;
-+    }
+     }
+ 
++    // Keeps only the adapters and encoders of a run that used any, as the image
++    // LoRA cache does: a context would otherwise hold every file it was given.
++    struct DartResourceRelease {
++        dgl::Context& execution;
++        const uint64_t epoch;
++
++        ~DartResourceRelease() {
++            const auto adapter = [](const dgl::Context::Resource& resource) {
++                const auto kind = resource.value.type().kind;
++                return kind == dgl::Kind::IPAdapter || kind == dgl::Kind::VisionEncoder;
++            };
++            if (std::none_of(execution.resources.begin(), execution.resources.end(), [&](const auto& entry) {
++                    return adapter(entry.second) && entry.second.last_use > epoch;
++                }))
++                return;
++            size_t count = 0;
++            for (auto it = execution.resources.begin(); it != execution.resources.end();) {
++                if (adapter(it->second) && it->second.value.idle() && it->second.last_use <= epoch) {
++                    it = execution.resources.erase(it);
++                    ++count;
++                } else {
++                    ++it;
++                }
++            }
++            if (!count)
++                return;
++            for (const auto& entry : *execution.backends)
++                sd_backend_clear_buffer_cache(entry.second.get());
++            LOG_VERBOSE("DGL released %zu adapters and encoders", count);
++        }
++    };
 +
 +    static void run_dart_program(GenerationContext& context, const SdDartProgram& spec, sd_result_t** out) {
 +        GenerationRun request(context);
@@ -58,6 +90,13 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +#endif
 +        if (!spec.invalid.empty())
 +            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, spec.invalid);
++        if (settings.embedding_count)
++            throw dgl::Error(SD_STATUS_UNSUPPORTED, "programs do not apply context embeddings");
++        if (spec.check_files) {
++            const auto refusal = spec.check_files(spec, definition.version);
++            if (!refusal.empty())
++                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
++        }
 +        if (std::find(spec.families.begin(), spec.families.end(), definition.id) == spec.families.end())
 +            throw dgl::Error(SD_STATUS_UNSUPPORTED, "the program does not support this model family: " + std::string(definition.id));
 +        const int multiple = sd::vae::spatial_scale(definition.version) * definition.geometry.diffusion_down_factor;
@@ -67,13 +106,14 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        auto program = dart_program(settings, definition, spec);
 +        for (const auto& [name, tensor] : spec.tensors)
 +            bind_tensor(program, name, tensor);
++        const DartResourceRelease release{context.execution, context.execution.resource_epoch};
 +        auto value  = request.execute_program(program);
 +        auto result = std::make_unique<sd_result_t>();
 +        append_program_image(*result, value, program.source);
 +        context.check_cancelled();
 +        *out = result.release();
-     }
- 
++    }
++
 +    static void compile_dart_program(const SdDartProgram& spec) {
 +        ContextConfig settings;
 +        settings.model_path = "model";
@@ -81,13 +121,14 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        definition.id      = "sd1";
 +        definition.version = VERSION_SD1;
 +        const auto program = dart_program(settings, definition, spec);
++        LOG_DEBUG("Checking DGL program:\n%s", program.source.c_str());
 +        dgl::compile(program.source, dgl::operations(), !spec.tensors.empty());
 +    }
 +
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
          auto& model            = context.model;
          const auto& definition = model.definition(context);
-@@ -439,3 +509,17 @@
+@@ -439,3 +550,17 @@
          return SD_STATUS_OK;
      }, SD_STATUS_LOAD_FAILED);
  }

@@ -104,7 +104,8 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // whatever the registry holds.
 //
 // A call in flight is the time a thread spends inside one of those calls,
-// sd_dart_generate_image_v2() or sd_dart_upscale_v1(), or between
+// sd_dart_generate_image_v2(), sd_dart_run_image_program_v1() or
+// sd_dart_upscale_v1(), or between
 // sd_dart_exit_call_begin() and sd_dart_exit_call_end().
 //
 // The wait ends when the calls do, and it has two bounds:
@@ -282,7 +283,8 @@ typedef struct {
 // (float, 0 to 100). negative_prompt (string) is optional. The IP-Adapter
 // program also requires ip_vision_path and ip_adapter_path (string),
 // ip_reference (U8 RGB tensor [3, width, height], each side at most 4096) and
-// ip_strength (float, 0 to 2).
+// ip_strength (float, 0 to 2). A reference more than four times as long as it
+// is wide, or the reverse, is cropped to that ratio around its middle.
 
 // SD_STATUS_OK when the program compiles on this runtime,
 // SD_STATUS_INVALID_ARGUMENT for an unknown id. Loads no model. Blocks after
@@ -291,9 +293,12 @@ SD_API sd_status_t sd_dart_program_status_v1(int32_t program);
 
 // Runs a program inside a tracked call, with the progress, cancellation, busy
 // refusal, exit wait, failure state and result ownership of
-// sd_dart_generate_image_v2(). Needs a context from
-// sd_dart_ctx_create_v2() or sd_dart_ctx_create_intrinsic_tiny_v2().
-// Returns SD_STATUS_UNSUPPORTED for a model family the program does not take.
+// sd_dart_generate_image_v2(). Needs a context from sd_dart_ctx_create_v2().
+// Returns SD_STATUS_UNSUPPORTED for a model family the program does not take
+// and for a context with `embeddings`, which programs do not apply.
+// Model files a program names are checked before they load. The context keeps
+// the last adapter and vision encoder a run used and releases the others when
+// it ends; while switching, both are loaded.
 // Required-LoRA checks, the LoRA cache bound and previews do not apply.
 // Failure clears result_out; see sd_dart_last_error(). Blocks after teardown.
 SD_API sd_status_t sd_dart_run_image_program_v1(sd_ctx_t* ctx, int32_t program,

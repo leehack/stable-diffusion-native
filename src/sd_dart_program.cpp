@@ -1,6 +1,7 @@
 #include "sd_dart_wrapper.h"
 #include "sd_dart_internal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <set>
@@ -76,7 +77,8 @@ bool describe(int32_t id, SdDartProgram& program, std::vector<Input>& schema) {
             return true;
         case SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG:
             program.families  = {"sd1"};
-            program.body      = kIpAdapterBody;
+            program.body        = kIpAdapterBody;
+            program.check_files = sd_dart_check_ip_adapter_files;
             program.resources = {{"ip_vision", "load_vision_encoder", "ip_vision_path", true},
                                  {"ip_model", "ip_adapter::load", "ip_adapter_path", false}};
             schema.insert(schema.end(), std::begin(kIpAdapter), std::end(kIpAdapter));
@@ -95,6 +97,32 @@ bool is_rgb_image(const sd_tensor_t* tensor) {
             return false;
     }
     return true;
+}
+
+// The vision preprocessing scales the short side to its input size and then
+// crops the middle square, so a longer side only costs memory and time. Sides
+// within this ratio are passed on unchanged.
+constexpr int64_t kMaxAspect = 4;
+
+const sd_tensor_t* crop_reference(const sd_tensor_t* image, SdDartProgram& program) {
+    const int64_t width  = sd_tensor_dim(image, 1);
+    const int64_t height = sd_tensor_dim(image, 2);
+    const int64_t shape[]{3, std::min(width, height * kMaxAspect), std::min(height, width * kMaxAspect)};
+    if (shape[1] == width && shape[2] == height) return image;
+    const int64_t left = (width - shape[1]) / 2;
+    const int64_t top  = (height - shape[2]) / 2;
+    const auto* source = static_cast<const uint8_t*>(sd_tensor_data(image));
+    std::vector<uint8_t> pixels;
+    pixels.reserve(static_cast<size_t>(3 * shape[1] * shape[2]));
+    for (int64_t y = top; y < top + shape[2]; ++y) {
+        const uint8_t* row = source + 3 * (y * width + left);
+        pixels.insert(pixels.end(), row, row + 3 * shape[1]);
+    }
+    std::shared_ptr<sd_tensor_t> cropped(
+        sd_tensor_create(SD_TENSOR_U8, 3, shape, pixels.data(), pixels.size()), sd_tensor_free);
+    if (!cropped) throw std::bad_alloc();
+    program.owned.push_back(cropped);
+    return cropped.get();
 }
 
 // Returns why the inputs are refused, or an empty string.
@@ -133,7 +161,7 @@ std::string bind_inputs(const std::vector<Input>& schema, const sd_dart_program_
             default:
                 if (input.tensor_count != 1 || !input.tensors || !is_rgb_image(input.tensors[0]))
                     return "program input '" + name + "' must be one U8 RGB image of at most 4096 pixels a side";
-                program.tensors.emplace_back(name, input.tensors[0]);
+                program.tensors.emplace_back(name, crop_reference(input.tensors[0], program));
         }
     }
     for (const auto& input : schema) {

@@ -2,6 +2,7 @@
 #define SD_DART_INTERNAL_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -29,7 +30,13 @@ struct SdDartProgram {
     std::vector<std::pair<std::string, const sd_tensor_t*>> tensors;
     const char* body = nullptr;
     std::string invalid;  // why the inputs were refused
+    // Why the model files are refused for this upstream SDVersion, or empty.
+    // Runs before anything is loaded and before the family check.
+    std::string (*check_files)(const SdDartProgram& program, int version) = nullptr;
+    // Tensors the runner created for `tensors`, such as a cropped reference.
+    std::vector<std::shared_ptr<sd_tensor_t>> owned;
 };
+std::string sd_dart_check_ip_adapter_files(const SdDartProgram& program, int version);
 sd_status_t sd_dart_ctx_run_program_impl(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);
 sd_status_t sd_dart_program_compile_impl(const SdDartProgram& program);
 sd_status_t sd_dart_exit_run_program(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);

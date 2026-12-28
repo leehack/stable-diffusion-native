@@ -172,8 +172,16 @@ and result ownership of `sd_dart_generate_image_v2()`. Context LoRA options,
 prompt `<image:>` references, tiling, circular axes and previews do not apply.
 `sd_dart_program_status_v1()` compiles a program without loading a model;
 check it before offering the feature. The plain program returns the same
-pixels as a generation with the same request, which catches upstream drift.
-A context with a `sampler_rng_type` other than its `rng_type` is refused.
+pixels as a generation with the same plain request, which catches upstream drift.
+A context with `embeddings`, or with a `sampler_rng_type` other than its
+`rng_type`, is refused.
+
+The IP-Adapter and vision encoder file headers are checked before any weight
+loads: the adapter must be a classic image projection with floating-point
+tensors whose shapes agree and yield at least one token, and the encoder
+tensors must be floating point or quantized. A context keeps only the last
+adapter and encoder; both pairs are loaded while it switches. A reference
+longer than 4:1 is center-cropped to 4:1.
 
 ### Image upscaling
 
