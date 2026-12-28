@@ -23,7 +23,9 @@ with 64 GiB RAM, macOS 27.2.1 (`26B131`), and Metal `MTL0`.
 `@rpath/libstable-diffusion.dylib` to a byte-identical copy of the library
 extracted from the release archive. Dart rewrote the library's install name
 and signed its staged copy. The Mach-O UUID and all 24 file-backed sections
-matched the extracted library.
+matched the extracted library. The CLI is a test harness for argument parsing
+and PNG output and is not a release file; all model code came from the
+published library.
 
 ## Recipes and results
 
@@ -46,6 +48,9 @@ DYLD_PRINT_LIBRARIES=1 "$sd_cli" \
   -o "$output"
 ```
 
+The CLI reports `--diffusion-fa` as deprecated; its current spelling is
+`--attn-type off,diffusion=flash`.
+
 | Variant | CLI wall time, including load | Dart load / first image | SHA-256 of decoded RGB on both paths |
 | --- | ---: | ---: | --- |
 | Distilled 4B | 7.59 s | 11.227 / 4.528 s | `e554ccbdf5cf9041bb6a44a7dcff4641e916b2dd7423ab5d8e28b2ebe71ebfb4` |
@@ -61,8 +66,8 @@ at sampling step 1, and after reload.
 ## Incompatible components
 
 With `Qwen3-1.7B-Q4_K_M.gguf` (width 2048) and the distilled transformer
-(which expects width 2560), the direct CLI reached Euler sampling and
-aborted at `GGML_ASSERT(ggml_can_mul_mat(a, b))` in `ggml.c:3378`.
+(which expects width 2560), `--steps 1` and the default attention setting,
+the direct CLI reached Euler sampling and aborted at `GGML_ASSERT(ggml_can_mul_mat(a, b))` in `ggml.c:3378`.
 The process exited 134 (SIGABRT). The macOS crash report recorded the CLI and
 dylib UUIDs above. On the same runtime, llamadart refuses a header-proven
 width mismatch before native startup with `LlamaModelException`.
