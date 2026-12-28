@@ -340,6 +340,23 @@ void check_parameters(sd_ctx_t* context) {
     changes("eta", ancestral, render(ancestral), [](Request& r) { r.eta = 1; });
 }
 
+// A program's graphs go through the wrapper's evaluation callback, and are cut
+// as those of a generation are.
+void check_graph_cuts(sd_ctx_t* context) {
+    const uint64_t threshold = sd_dart_graph_split_threshold();
+    sd_dart_graph_split_set_threshold(1);
+    auto plain = image_test::image_options(kSize, 2);
+    image_test::require(sd_opt_set_string(plain.get(), "sample.method", "euler"));
+    image_test::require(sd_opt_set_string(plain.get(), "sample.scheduler", "discrete"));
+    uint64_t before = sd_dart_graph_split_cuts();
+    generate(context, plain.get());
+    const uint64_t generated = sd_dart_graph_split_cuts() - before;
+    before = sd_dart_graph_split_cuts();
+    CHECK(run(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, image_test::program_inputs(kSize, 2)) == SD_STATUS_OK);
+    CHECK(generated > 0 && sd_dart_graph_split_cuts() - before == generated);
+    sd_dart_graph_split_set_threshold(threshold);
+}
+
 void exercise(const char* model, const char* backend, const char* adapter, const char* vision) {
     sd_dart_log_enable();
     sd_dart_log_set_level(SD_LOG_VERBOSE);
@@ -353,6 +370,7 @@ void exercise(const char* model, const char* backend, const char* adapter, const
     mark = latest_log();
 
     check_parameters(context);
+    check_graph_cuts(context);
     CHECK(model_reads(model, mark) == 0);
 
     check_inputs(context, adapter, vision);
@@ -546,22 +564,32 @@ void ip_adapter(char** argv, int argc) {
         std::filesystem::copy_file(source, path);
         return path;
     };
-    for (int file = 0; file < 2; ++file) {
+    // The third run replaces the adapter the second one left loaded, after the
+    // program has taken it from the cache.
+    for (int run_index = 0; run_index < 3; ++run_index) {
+        const int file = run_index == 1;
         const auto vision = written("swapped-vision.safetensors", argv[3]);
         const auto adapter = written("swapped-adapter.safetensors", argv[4]);
         const auto replacement = written("replacement.safetensors", argv[9 + file]);
-        // The vision encoder is swapped once the program starts, and the
-        // adapter when the vision encoder is read a second time, for its load.
-        Swap swap = file ? Swap{"Executing DGL program", replacement, vision, 1}
-                         : Swap{"parse '" + vision + "'", replacement, adapter, 2};
-        sd_set_log_callback(swap_file, &swap, false);
         auto inputs = adapted(adapter.c_str(), 0, 0.8);
         find(inputs, "ip_vision_path").string = vision.c_str();
-        CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs) != SD_STATUS_OK);
+        if (run_index == 2)
+            CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs) == SD_STATUS_OK);
+        // The vision encoder is swapped once the program starts, and the
+        // adapter when the vision encoder is read a second time, for its load.
+        Swap swap = file           ? Swap{"Executing DGL program", replacement, vision, 1}
+                    : run_index == 0 ? Swap{"parse '" + vision + "'", replacement, adapter, 2}
+                                     : Swap{"encode_vision completed", replacement, adapter, 1};
+        sd_set_log_callback(swap_file, &swap, false);
+        const auto status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs);
+        std::printf("replaced file status %d\n", status);
+        CHECK(status == SD_STATUS_LOAD_FAILED);
         sd_set_log_callback(nullptr, nullptr, false);
         CHECK(swap.refused.find(file ? "vision encoder tensor" : "IP-Adapter tensor") != std::string::npos);
         std::printf("refused a replaced file: %s", swap.refused.c_str());
     }
+    sd_dart_log_enable();
+    CHECK(generate(context, plain.get()) == baseline);
     for (const auto* name : {"swapped-vision.safetensors", "swapped-adapter.safetensors"})
         std::filesystem::remove(out + "/" + name);
 

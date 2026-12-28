@@ -29,6 +29,7 @@ bool is_float(const TensorStorage& tensor) {
 }
 
 thread_local bool checking_loads = false;
+thread_local std::string load_refusal;
 
 std::string check_adapter(ModelLoader& loader) {
     const auto& tensors = loader.get_tensor_storage_map();
@@ -95,11 +96,15 @@ std::string sd_dart_check_ip_adapter_files(const SdDartProgram& program, int ver
     return check_vision_encoder(vision);
 }
 
-SdDartCheckedLoads::SdDartCheckedLoads() { checking_loads = true; }
+SdDartCheckedLoads::SdDartCheckedLoads() {
+    checking_loads = true;
+    load_refusal.clear();
+}
 SdDartCheckedLoads::~SdDartCheckedLoads() { checking_loads = false; }
+std::string SdDartCheckedLoads::refusal() const { return load_refusal; }
 
 std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision) {
     if (!checking_loads) return "";
     auto& read = const_cast<ModelLoader&>(loader);  // The map getter is not const.
-    return vision ? check_vision_encoder(read) : check_adapter(read);
+    return load_refusal = vision ? check_vision_encoder(read) : check_adapter(read);
 }

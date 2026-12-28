@@ -48,6 +48,8 @@ struct SdDartCheckedLoads {
     SdDartCheckedLoads();
     ~SdDartCheckedLoads();
     SdDartCheckedLoads(const SdDartCheckedLoads&) = delete;
+    // Why a load was refused, or empty.
+    std::string refusal() const;
 };
 // Empty when accepted, or when no program is running.
 std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision);

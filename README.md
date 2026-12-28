@@ -185,12 +185,11 @@ A context with `embeddings`, or with a `sampler_rng_type` other than its
 
 The IP-Adapter and vision encoder file headers are checked before any weight
 loads: the adapter must be a classic image projection with floating-point
-tensors whose shapes agree and yield at least one token, and the encoder
-tensors must be floating point or quantized. The same checks run again on
-the header each weight load reads, for a file replaced during a call. A context
-keeps only the last
-adapter and encoder; both pairs are loaded while it switches. A reference
-longer than 4:1 is center-cropped to 4:1.
+tensors whose shapes agree and yield at least one token, and the encoder tensors
+must be floating point or quantized. The same checks run again on the header
+each weight load reads, for a file replaced during a call. A context keeps only
+the last adapter and encoder; both pairs are loaded while it switches. A
+reference longer than 4:1 is center-cropped to 4:1.
 
 ### Image upscaling
 

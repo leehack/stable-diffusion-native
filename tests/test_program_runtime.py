@@ -23,8 +23,8 @@ MODEL_DIR = os.environ.get("SD_IP_ADAPTER_MODEL_DIR", "")
 
 
 # Ranges that keep the synthetic model's images away from all black or white.
-WEIGHT_SCALE = tuple(map(float, os.environ.get("W", "-0.1,0.1").split(",")))
-DECODER_SCALE = tuple(map(float, os.environ.get("D", "-0.05,0.05").split(",")))
+WEIGHT_SCALE = (-0.1, 0.1)
+DECODER_SCALE = (-0.05, 0.05)
 WIDTHS = {"F32": 4, "F16": 2, "BF16": 2, "I32": 4, "I64": 8}
 
 

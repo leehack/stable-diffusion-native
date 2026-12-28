@@ -9,7 +9,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
  #include "sd_dart_internal.h"
  
  #include <algorithm>
-@@ -254,8 +255,119 @@
+@@ -254,8 +255,128 @@
          program.source += "}\n";
          request.execute_program(program);
          control_net = load_control_net;
@@ -108,7 +108,16 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +            bind_tensor(program, name, tensor);
 +        const DartResourceRelease release{context.execution, context.execution.resource_epoch};
 +        const SdDartCheckedLoads checked_loads;
-+        auto value  = request.execute_program(program);
++        auto value  = [&] {
++            try {
++                return request.execute_program(program);
++            } catch (...) {
++                // A cached component refuses while running, not while loading.
++                if (checked_loads.refusal().empty())
++                    throw;
++                throw dgl::Error(SD_STATUS_LOAD_FAILED, checked_loads.refusal());
++            }
++        }();
 +        auto result = std::make_unique<sd_result_t>();
 +        append_program_image(*result, value, program.source);
 +        context.check_cancelled();
@@ -129,7 +138,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
          auto& model            = context.model;
          const auto& definition = model.definition(context);
-@@ -439,3 +551,17 @@
+@@ -439,3 +560,17 @@
          return SD_STATUS_OK;
      }, SD_STATUS_LOAD_FAILED);
  }
