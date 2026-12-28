@@ -184,6 +184,22 @@ safe as a Dart leaf call. Each tiled pass reports from zero through its tile
 total. An untiled pass emits no tile reports and completes its graph before
 observing cancellation. Cancellation also applies between repeated passes.
 
+### GPU device loss
+
+| Function | Behavior |
+| --- | --- |
+| `sd_dart_gpu_device_lost` | Whether a Vulkan device was lost since the process started. Never returns to false. |
+
+A driver reset loses the device, and ggml cannot create another one in the
+same process. The call that hits the loss fails with upstream's status. After
+it, the wrapper's create, generate and upscale calls return
+`SD_DART_STATUS_DEVICE_LOST` (15, not named by `sd_status_t`) without calling
+into the GPU, so restart the process to use the GPU again. A context or
+upscaler with `backend` `cpu`, and `params_backend` unset, empty or `cpu`,
+still runs, and freeing works. The loss is read from logged messages, which
+the guarded calls enable; raw upstream calls and the device memory queries are
+not guarded.
+
 ### Exit teardown
 
 ```c

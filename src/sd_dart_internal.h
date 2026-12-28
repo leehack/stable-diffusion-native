@@ -35,6 +35,11 @@ bool sd_dart_required_loras_active();
 // Registers the graph splitter with upstream when its threshold is nonzero.
 void sd_dart_graph_split_install();
 
+// Whether `backend` and `params_backend` keep a context or upscaler on the CPU.
+bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend);
+// The same for options not yet loaded from. False when they do not resolve.
+bool sd_dart_options_are_cpu_only(const sd_opt_t* options, bool upscaler);
+
 // What the wrapper's sources share with each other. Not shipped and not
 // exported.
 
@@ -51,7 +56,6 @@ void sd_dart_graph_split_install();
 bool sd_dart_exit_driver_is_armed();
 void sd_dart_exit_arm_discovered_driver();
 void sd_dart_discover_driver_for_exit() noexcept;
-bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend);
 void sd_dart_exit_classify_generation(const sd_dgl_ctx_t* execution,
                                      const char* backend, const char* params_backend);
 bool sd_dart_upscaler_is_cpu_only(const sd_upscaler_t* upscaler);

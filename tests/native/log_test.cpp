@@ -121,6 +121,23 @@ std::string numbered(uint64_t n, size_t bytes) {
     return text;
 }
 
+// The latch is one-way, so each positive text gets a process of its own.
+void test_device_lost(const char* text) {
+    sd_dart_log_enable();
+    sd_dart_log_set_level(SD_LOG_ERROR + 1);
+    log(SD_LOG_ERROR, "ggml - ggml_vulkan: error eErrorOutOfDeviceMemory at ggml-vulkan.cpp:1");
+    log(SD_LOG_ERROR, "vk::Device::allocateMemory: ErrorOutOfDeviceMemory");
+    log(SD_LOG_ERROR, "vk::Queue::submit: ErrorInitializationFailed");
+    log(SD_LOG_ERROR, "ggml - ggml_vulkan: waitForFences error during serialized submission");
+    log(SD_LOG_WARN, "ggml - ggml_vulkan: device lost on a warning line");
+    log(SD_LOG_INFO, "loading /models/ErrorDeviceLost.safetensors");
+    CHECK(!sd_dart_gpu_device_lost());
+    log(SD_LOG_ERROR, text);
+    CHECK(sd_dart_gpu_device_lost());
+    log(SD_LOG_ERROR, "a later error");
+    CHECK(sd_dart_gpu_device_lost());
+}
+
 void test_before_enable() {
     CHECK(read(0).sequence == 0);
     CHECK(sd_dart_log_read(0, nullptr, 0, nullptr, nullptr) == 0);
@@ -614,6 +631,10 @@ void ggml_log_set(ggml_log_callback callback, void* data) {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "device-lost") == 0) {
+        test_device_lost(argv[2]);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "exit") == 0) {
         return test_exit();
     }

@@ -123,6 +123,10 @@ bool generate_discarding_result(sd_ctx_t* context, const sd_img_gen_opt_t* optio
 
 bool sd_dart_exit_teardown_started_for_test();
 
+std::atomic<int> contexts_created{0};
+std::atomic<int> generations_run{0};
+std::atomic<int> upscalers_created{0};
+
 std::atomic<enum ggml_backend_dev_type> test_device_type{GGML_BACKEND_DEVICE_TYPE_GPU};
 
 namespace {
@@ -1478,6 +1482,84 @@ int test_upscale_in_flight() {
     return 0;
 }
 
+// A lost device: nothing that would use it reaches upstream again, work placed
+// on the CPU alone goes on, and everything can still be freed.
+int test_device_lost() {
+    constexpr auto kLost = static_cast<sd_status_t>(SD_DART_STATUS_DEVICE_LOST);
+    static int upscales = 0;
+    upscale_probe = +[](sd_upscaler_t*, sd_result_t** out) {
+        ++upscales;
+        *out = new sd_result{1};
+        return SD_STATUS_OK;
+    };
+    sd_ctx_opt_t gpu{};
+    sd_ctx_opt_t cpu{};
+    cpu.backend = "cpu";
+    sd_ctx_opt_t gpu_parameters{};
+    gpu_parameters.backend        = "cpu";
+    gpu_parameters.params_backend = "gpu";
+    sd_ctx_t* gpu_context = create_tracked(&gpu);
+    sd_ctx_t* cpu_context = create_tracked(&cpu);
+    CHECK(gpu_context && cpu_context);
+    sd_upscaler_t* gpu_upscaler = nullptr;
+    sd_upscaler_t* cpu_upscaler = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(&gpu, &gpu_upscaler) == SD_STATUS_OK);
+    CHECK(sd_dart_upscaler_create_v1(&cpu, &cpu_upscaler) == SD_STATUS_OK);
+    CHECK(!sd_dart_gpu_device_lost());
+
+    upstream_log(SD_LOG_ERROR, "ggml - ggml_vulkan: device lost on GPU");
+    CHECK(sd_dart_gpu_device_lost());
+
+    const int contexts  = contexts_created.load();
+    const int upscalers = upscalers_created.load();
+    for (const sd_ctx_opt_t* options : {&gpu, &gpu_parameters}) {
+        for (const auto create : {sd_dart_ctx_create_v2, sd_dart_ctx_create_intrinsic_tiny_v2}) {
+            sd_ctx_t* context = gpu_context;
+            CHECK(create(options, &context) == kLost);
+            CHECK(context == nullptr);
+            CHECK(last_error().find("device was lost") != std::string::npos);
+        }
+        sd_upscaler_t* upscaler = gpu_upscaler;
+        CHECK(sd_dart_upscaler_create_v1(options, &upscaler) == kLost);
+        CHECK(upscaler == nullptr);
+    }
+    CHECK(contexts_created.load() == contexts);
+    CHECK(upscalers_created.load() == upscalers);
+
+    sd_img_gen_opt_t request{};
+    sd_result_t* result = nullptr;
+    const int generations = generations_run.load();
+    CHECK(sd_dart_generate_image_v2(gpu_context, &request, &result) == kLost);
+    CHECK(sd_dart_generate_image_required_loras_v2(gpu_context, &request, &result) == kLost);
+    const sd_dart_preview_opt_t preview{1, SD_DART_PREVIEW_MODE_PROJ, 1, 0};
+    CHECK(sd_dart_generate_image_preview_v1(gpu_context, &request, &preview, &result) == kLost);
+    CHECK(result == nullptr && generations_run.load() == generations);
+    CHECK(last_error().find("device was lost") != std::string::npos);
+
+    sd_upscale_opt_t upscale{};
+    CHECK(sd_dart_upscale_v1(gpu_upscaler, &upscale, &result) == kLost);
+    CHECK(result == nullptr && upscales == 0);
+
+    sd_ctx_t* context = nullptr;
+    CHECK(sd_dart_ctx_create_v2(&cpu, &context) == SD_STATUS_OK);
+    CHECK(contexts_created.load() == contexts + 1);
+    CHECK(generate_discarding_result(context, &request));
+    CHECK(generate_discarding_result(cpu_context, &request));
+    CHECK(generations_run.load() == generations + 2);
+    sd_upscaler_t* upscaler = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(&cpu, &upscaler) == SD_STATUS_OK);
+    CHECK(sd_dart_upscale_v1(cpu_upscaler, &upscale, &result) == SD_STATUS_OK && upscales == 1);
+    sd_result_free(result);
+
+    for (void* object : {static_cast<void*>(gpu_context), static_cast<void*>(cpu_context),
+                         static_cast<void*>(context), static_cast<void*>(gpu_upscaler),
+                         static_cast<void*>(cpu_upscaler), static_cast<void*>(upscaler)}) {
+        sd_dart_exit_free(object);
+    }
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    return 0;
+}
+
 int test_guarded_upscaler() {
     CHECK(sd_dart_exit_tracked_count() == 0);
     sd_upscaler_opt_t params{};
@@ -2234,8 +2316,13 @@ const char* sd_get_last_error() {
     return "";
 }
 
+bool sd_dart_options_are_cpu_only(const sd_opt_t* options, bool) {
+    return options && sd_dart_backend_is_explicit_cpu(options->backend, options->params_backend);
+}
+
 sd_status_t sd_ctx_create(const sd_ctx_opt_t* options, sd_ctx_t** out) {
     CHECK(out);
+    contexts_created.fetch_add(1);
     *out = new sd_ctx_t;
     (*out)->options = *options;
     (*out)->execution.batched_cfg = options->batched_cfg;
@@ -2343,6 +2430,7 @@ void sd_ctx_free(sd_ctx_t* sd_ctx) {
 }
 
 sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options, sd_result_t** out) {
+    generations_run.fetch_add(1);
     last_request.store(options);
     last_result_out.store(out);
     CHECK(out != nullptr);
@@ -2366,6 +2454,7 @@ sd_status_t sd_generate_image(sd_ctx_t* context, const sd_img_gen_opt_t* options
 }
 
 sd_status_t sd_upscaler_create(const sd_upscaler_opt_t* options, sd_upscaler_t** out) {
+    upscalers_created.fetch_add(1);
     *out = new sd_upscaler;
     (*out)->options = *options;
     if (upscaler_creation_probe) upscaler_creation_probe(*out);
@@ -2579,6 +2668,7 @@ int main(int argc, char** argv) {
         {"last-error", test_last_error},
         {"generation-backend-failure", test_generation_backend_failure},
         {"guarded-upscaler", test_guarded_upscaler},
+        {"device-lost", test_device_lost},
         {"upscaler-create-in-flight", test_upscaler_create_in_flight},
         {"upscale-in-flight", test_upscale_in_flight},
         {"generation-without-images", test_generation_requires_output},

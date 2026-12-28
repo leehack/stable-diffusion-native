@@ -46,6 +46,8 @@ struct Entry {
     bool record_progress     = false;
     bool preview_registered = false;
     sd_dart_upscaler_info_t upscaler_info{};
+    // Created from options that keep it off the GPU.
+    bool cpu_backend = false;
 #if SD_DART_EXIT_ON_LINUX
     bool cpu_only = false;
 #endif
@@ -224,7 +226,7 @@ void arm() {
 
 bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int32_t stage,
             bool control_net = false, bool record_progress = false,
-            const sd_dart_upscaler_info_t& upscaler_info = {}
+            const sd_dart_upscaler_info_t& upscaler_info = {}, bool cpu_backend = false
 #if SD_DART_EXIT_ON_LINUX
             , bool cpu_only = false
 #endif
@@ -240,7 +242,8 @@ bool insert(void* object, void (*free_fn)(void*), void (*cancel_fn)(void*), int3
             return false;
         }
         registry.objects[object] = {free_fn, cancel_fn, stage, registry.next_order++,
-                                    false, control_net, record_progress, false, upscaler_info};
+                                    false, control_net, record_progress, false, upscaler_info,
+                                    cpu_backend};
 #if SD_DART_EXIT_ON_LINUX
         registry.objects.at(object).cpu_only = cpu_only;
 #endif
@@ -411,6 +414,13 @@ __attribute__((visibility("hidden"))) int __cxa_atexit(void (*destroy)(void*), v
 }
 #endif
 
+bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend) {
+    const auto is_cpu = [](const char* name) {
+        return name && (std::strcmp(name, "cpu") == 0 || std::strcmp(name, "CPU") == 0);
+    };
+    return is_cpu(backend) && (!params_backend || !*params_backend || is_cpu(params_backend));
+}
+
 #if SD_DART_EXIT_ON_LINUX
 bool sd_dart_exit_driver_is_armed() {
     return state().driver_exit_pid.load() == getpid();
@@ -418,13 +428,6 @@ bool sd_dart_exit_driver_is_armed() {
 
 void sd_dart_exit_arm_discovered_driver() {
     if (!sd_dart_exit_driver_is_armed()) register_gpu_exit(false);
-}
-
-bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_backend) {
-    const auto is_cpu = [](const char* name) {
-        return name && (std::strcmp(name, "cpu") == 0 || std::strcmp(name, "CPU") == 0);
-    };
-    return is_cpu(backend) && (!params_backend || !*params_backend || is_cpu(params_backend));
 }
 
 void sd_dart_exit_classify_generation(const sd_dgl_ctx_t* execution,
@@ -609,6 +612,14 @@ static sd_status_t record_upstream_failure(sd_status_t status) {
     return status;
 }
 
+static bool refused_on_lost_device(bool cpu_backend) {
+    if (cpu_backend || !sd_dart_gpu_device_lost()) return false;
+    sd_dart_log_load_rejected("The GPU device was lost. Restart the process to use the GPU again.");
+    return true;
+}
+
+static constexpr auto kDeviceLost = static_cast<sd_status_t>(SD_DART_STATUS_DEVICE_LOST);
+
 static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, bool intrinsic_tiny) {
     Call call(kObjectCall | kWorkCall);
     if (out) *out = nullptr;
@@ -619,6 +630,8 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
         sd_dart_log_load_rejected("ctx_out is required");
         return SD_STATUS_INVALID_ARGUMENT;
     }
+    const bool cpu_backend = sd_dart_options_are_cpu_only(options, false);
+    if (refused_on_lost_device(cpu_backend)) return kDeviceLost;
 #if SD_DART_EXIT_ON_LINUX
     sd_dart_discover_driver_for_exit();
 #endif
@@ -669,7 +682,8 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
     if (prepared != SD_STATUS_OK) {
         return record_upstream_failure(prepared);
     }
-    if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net, record_progress)) {
+    if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net, record_progress,
+                {}, cpu_backend)) {
         return SD_STATUS_BUSY;
     }
 #if SD_DART_EXIT_ON_LINUX
@@ -736,6 +750,7 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
         }
     }
     if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
+    if (refused_on_lost_device(entry.cpu_backend)) return kDeviceLost;
     if (entry.backend_failed) {
         sd_dart_log_generation_failed();
         return SD_STATUS_GENERATION_FAILED;
@@ -829,6 +844,8 @@ sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upsc
         sd_dart_log_load_rejected("upscaler_out is required");
         return SD_STATUS_INVALID_ARGUMENT;
     }
+    const bool cpu_backend = sd_dart_options_are_cpu_only(options, true);
+    if (refused_on_lost_device(cpu_backend)) return kDeviceLost;
 #if SD_DART_EXIT_ON_LINUX
     sd_dart_discover_driver_for_exit();
 #endif
@@ -855,7 +872,7 @@ sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upsc
             upscaler, sd_dart_upscaler_progress_record, reinterpret_cast<void*>(info.id), &progress);
         if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
         if (!insert(upscaler, free_upscaler, cancel_upscaler, SD_DART_EXIT_STAGE_CONTEXT,
-                    false, false, info
+                    false, false, info, cpu_backend
 #if SD_DART_EXIT_ON_LINUX
                     , sd_dart_upscaler_is_cpu_only(upscaler)
 #endif
@@ -894,12 +911,14 @@ sd_status_t sd_dart_upscale_v1(sd_upscaler_t* upscaler, const sd_upscale_opt_t* 
         if (found->second.cpu_only) call.mark_cpu_only(registry);
 #endif
         info.id = found->second.upscaler_info.id;
-        if (!out || found->second.backend_failed) {
+        const bool lost = !found->second.cpu_backend && sd_dart_gpu_device_lost();
+        if (!out || lost || found->second.backend_failed) {
             found->second.upscaler_info = info;
             if (!out) {
                 sd_dart_log_load_rejected("result_out is required");
                 return SD_STATUS_INVALID_ARGUMENT;
             }
+            if (refused_on_lost_device(found->second.cpu_backend)) return kDeviceLost;
             sd_dart_log_generation_failed();
             return SD_STATUS_GENERATION_FAILED;
         }

@@ -22,6 +22,8 @@ SOURCES = [
 INCLUDE_DIRS = [REPO_ROOT / "src", UPSTREAM / "include", UPSTREAM / "ggml" / "include"]
 COMPILER = os.environ.get("CXX") or shutil.which("c++")
 SANITIZERS = ("address", "thread")
+# ggml-vulkan's own report, and what vulkan.hpp's exception says.
+DEVICE_LOST = ("ggml - ggml_vulkan: device lost on Radeon", "vk::Device::waitForFences: ErrorDeviceLost")
 SANITIZER_ENV = {
     # The `exit` run leaves threads behind on purpose.
     "ASAN_OPTIONS": "detect_leaks=0",
@@ -56,7 +58,7 @@ class LogTest(unittest.TestCase):
             binary = Path(directory) / "log_test"
             subprocess.run(compile_command(binary, SOURCES, *flags), check=True)
             # `exit` leaves threads logging and reading while exit() runs.
-            for arguments in ([], *[["exit"]] * 5):
+            for arguments in ([], *[["device-lost", text] for text in DEVICE_LOST], *[["exit"]] * 5):
                 result = subprocess.run(
                     [str(binary), *arguments], capture_output=True, text=True, timeout=600,
                     env={**os.environ, **SANITIZER_ENV})

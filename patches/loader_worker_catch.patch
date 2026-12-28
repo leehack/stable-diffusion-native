@@ -1,0 +1,27 @@
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1428,6 +1428,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                 TensorScratch convert_buffer;
+                 TensorScratch zip_entry_buffer;
+ 
++                // Nothing above this thread catches, and a backend throws from
++                // ggml_backend_tensor_set() when it loses the device.
++                try {
+                 while (true) {
+                     int64_t t0, t1;
+                     size_t idx = tensor_idx.fetch_add(1);
+@@ -1608,6 +1611,13 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+                     bytes_processed.fetch_add((uint64_t)nbytes_to_read);
+                 }
++                } catch (const std::exception& e) {
++                    LOG_ERROR("load tensors failed: %s", e.what());
++                    failed = true;
++                } catch (...) {
++                    LOG_ERROR("load tensors failed: unknown exception");
++                    failed = true;
++                }
+                 if (zip != nullptr) {
+                     zip_close(zip);
+                 }

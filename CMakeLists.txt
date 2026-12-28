@@ -141,6 +141,7 @@ sd_native_carry_patch(ays_model_family.patch src/dgl/bindings/components.cpp)
 sd_native_carry_patch(sdxl_diffusers_text_encoder_names.patch src/name_conversion.cpp)
 sd_native_carry_patch(sdxl_openclip_text_projection.patch src/model_loader_files.cpp src/model_loader.cpp src/convert.cpp)
 sd_native_carry_patch(diffusers_fp16_variant.patch src/model_loader.cpp)
+sd_native_carry_patch(loader_worker_catch.patch src/model_loader.cpp)
 sd_native_carry_patch(compvis_timestep_clamp.patch src/runtime/denoiser.hpp)
 sd_native_carry_patch(one_step_schedulers.patch src/runtime/denoiser.hpp)
 sd_native_carry_patch(gguf_tensor_info_bounds.patch src/model_io/gguf_reader_ext.h src/model_io/gguf_io.cpp)
@@ -235,6 +236,7 @@ target_sources(stable-diffusion PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_graph_split.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_internal.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_log.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_options.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_preview.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_upscaler_progress.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/sd_dart_wrapper.cpp"
@@ -275,7 +277,10 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(sd_diffusers_fp16_variant_test EXCLUDE_FROM_ALL
         tests/native/diffusers_fp16_variant_test.cpp
         $<TARGET_OBJECTS:stable-diffusion>)
-    foreach(probe sd_projection_mmap_test sd_diffusers_fp16_variant_test)
+    add_executable(sd_loader_worker_test EXCLUDE_FROM_ALL
+        tests/native/loader_worker_test.cpp
+        $<TARGET_OBJECTS:stable-diffusion>)
+    foreach(probe sd_projection_mmap_test sd_diffusers_fp16_variant_test sd_loader_worker_test)
         target_include_directories(${probe} PRIVATE
             "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
         target_compile_definitions(${probe} PRIVATE
@@ -284,4 +289,5 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(${probe} PRIVATE ggml Threads::Threads onig sd-utf8proc zip)
         set_target_properties(${probe} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     endforeach()
+    target_include_directories(sd_loader_worker_test PRIVATE "${SD_NATIVE_UPSTREAM_DIR}/ggml/src")
 endif()
