@@ -258,7 +258,9 @@ jobs:
       - name: Graph evaluation callback
         if: matrix.smoke
         shell: bash
-        run: python -m unittest discover -s tests -p test_graph_eval_callback.py -v
+        run: |
+          python -m unittest discover -s tests -p test_graph_eval_callback.py -v
+          python -m unittest discover -s tests -p test_flash_attention_split.py -v
         env:
           SD_GRAPH_SPLIT_TARGET: ${{ matrix.target }}
           SD_REQUIRE_RUNTIME: "1"
@@ -344,6 +346,7 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_graph_split_runtime.py -v
           python3 -m unittest discover -s tests -p test_graph_eval_callback.py -v
+          python3 -m unittest discover -s tests -p test_flash_attention_split.py -v
         env:
           SD_GRAPH_SPLIT_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"
