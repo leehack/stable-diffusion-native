@@ -137,6 +137,8 @@ sd_native_carry_patch(loader_scratch_vm_allocate.patch src/model_loader.cpp)
 sd_native_carry_patch(ctx_prepare_components_v2.patch src/api/generation_program.cpp)
 sd_native_carry_patch(upscaler_wrapper_hooks_v1.patch src/api/upscaler.cpp)
 sd_native_carry_patch(mosr_layer_validation.patch src/model/upscaler/mosr.hpp)
+sd_native_carry_patch(upscaler_detection_bounds.patch src/model/upscaler/mosr.hpp
+    src/model/upscaler/esrgan.hpp src/model/upscaler/scale.cpp)
 sd_native_carry_patch(ays_model_family.patch src/dgl/bindings/components.cpp)
 sd_native_carry_patch(sdxl_diffusers_text_encoder_names.patch src/name_conversion.cpp)
 sd_native_carry_patch(sdxl_openclip_text_projection.patch src/model_loader_files.cpp src/model_loader.cpp src/convert.cpp)
