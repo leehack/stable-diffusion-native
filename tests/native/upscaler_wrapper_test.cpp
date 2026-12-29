@@ -261,6 +261,7 @@ void reject_layout(const char* model, const char* backend, const char* replaceme
     char error[2048]{};
     CHECK(out == nullptr && sd_dart_last_error(error, sizeof(error)) > 0);
     CHECK(sd_dart_exit_tracked_count() == 0);
+    std::printf("%s\n", error);
 
     auto handle = create(model, backend, 16);
     const auto request = image_test::upscale_options(9, 7);
