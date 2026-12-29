@@ -1,0 +1,179 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+index 6435092..0c12129 100644
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -10,6 +10,7 @@
+ #include "core/ggml_compat.h"
+ #include "core/ggml_extend_backend.h"
+ #include "core/util.h"
++#include "sd_dart_internal.h"
+ 
+ namespace sd {
+     struct MeasurementGraph {
+@@ -24,11 +25,21 @@ namespace sd {
+         }
+     };
+ 
+-    // The scheduler needs the callback before it reserves or allocates. Without one
+-    // ggml fuses extension kernel nodes and gives their intermediate tensors no
+-    // memory, which running the graph node by node for a callback then reads.
+-    static void set_eval_callback(ggml_backend_sched_t scheduler) {
+-        ggml_backend_sched_set_eval_callback(scheduler, sd_get_backend_eval_callback(), sd_get_backend_eval_callback_data());
++    // The callback a graph runs with. The scheduler needs it before it reserves or
++    // allocates: without one ggml fuses extension kernel nodes and gives their
++    // intermediate tensors no memory, which running the graph node by node for a
++    // callback then reads.
++    static std::pair<sd_graph_eval_callback_t, void*> eval_callback(const ggml_cgraph* graph,
++                                                                    ggml_backend_t backend,
++                                                                    const std::vector<ggml_backend_t>& extra_backends,
++                                                                    uint64_t* pending) {
++        const bool vulkan = sd_backend_is(backend, "Vulkan") ||
++                            std::any_of(extra_backends.begin(), extra_backends.end(),
++                                        [](ggml_backend_t extra) { return sd_backend_is(extra, "Vulkan"); });
++        auto callback     = sd_get_backend_eval_callback();
++        void* data        = sd_get_backend_eval_callback_data();
++        sd_dart_graph_eval_select(graph, vulkan, pending, &callback, &data);
++        return {callback, data};
+     }
+ 
+     struct ComputeWorkspace::MeasurementScheduler {
+@@ -154,7 +165,8 @@ namespace sd {
+         if (ensure_host_memory && !ensure_host_memory(host_bytes, false))
+             return AllocStatus::AllocFailed;
+         ggml_backend_sched_reset(scheduler_);
+-        set_eval_callback(scheduler_);
++        const auto callback = eval_callback(graph, backend_, extra_backends_, &flash_work_);
++        ggml_backend_sched_set_eval_callback(scheduler_, callback.first, callback.second);
+         assign_nodes(scheduler_, graph);
+         // Scheduler allocation rewrites sources. Split the execution graph only once.
+         if (!ggml_backend_sched_alloc_graph(scheduler_, graph)) {
+@@ -195,6 +207,7 @@ namespace sd {
+                 visit(source);
+             }
+         }
++        const auto callback = eval_callback(graph, backend_, extra_backends_, &flash_work_);
+         std::vector<uint8_t> key;
+         if (cache_measurement) {
+             key.reserve(tensors.size() * sizeof(ggml_tensor));
+@@ -202,7 +215,7 @@ namespace sd {
+                 const auto* bytes = reinterpret_cast<const uint8_t*>(&value);
+                 key.insert(key.end(), bytes, bytes + sizeof(value));
+             };
+-            append(sd_get_backend_eval_callback());
++            append(callback.first);
+             append(ggml_graph_n_nodes(graph));
+             append(ggml_graph_n_leafs(graph));
+             for (auto tensor : tensors) {
+@@ -314,7 +327,7 @@ namespace sd {
+         }
+         auto scheduler = measurement->scheduler;
+         ggml_backend_sched_reset(scheduler);
+-        set_eval_callback(scheduler);
++        ggml_backend_sched_set_eval_callback(scheduler, callback.first, callback.second);
+         assign_nodes(scheduler, copy_graph);
+         std::vector<size_t> sizes(extra_backends_.size() + 2);
+         try {
+diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
+index 7548b70..576c208 100644
+--- a/src/core/compute_workspace.h
++++ b/src/core/compute_workspace.h
+@@ -24,6 +24,8 @@ namespace sd {
+         ggml_backend_sched_t scheduler_ = nullptr;
+         size_t scheduler_capacity_      = 0;
+         bool active_                    = false;
++        // Flash attention work since the last cut of the graph being computed.
++        uint64_t flash_work_            = 0;
+         std::vector<size_t> peak_scheduler_bytes_;
+         struct CachedMeasurement {
+             std::vector<uint8_t> key;
+diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
+index 93063fb..81b1d5e 100644
+--- a/src/core/ggml_extend.cpp
++++ b/src/core/ggml_extend.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_runner.h"
++#include "core/util.h"
++#include "sd_dart_internal.h"
+ 
+ ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
+     auto ctx = runner_ctx->ggml_ctx;
+@@ -828,11 +830,49 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+             mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
+         }
+ 
+-        auto out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
+-        if (!ggml_backend_supports_op(backend, out)) {
++        auto attend = [&](ggml_tensor* q_part) -> ggml_tensor* {
++            auto part = ggml_flash_attn_ext(ctx, q_part, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++            if (!ggml_backend_supports_op(backend, part)) {
++                return nullptr;
++            }
++            ggml_prec_set_acc(part, GGML_PREC_F32);
++            return part;
++        };
++
++        // A node runs in one submission, so unmasked queries are attended in
++        // pieces that each hold at most the backend's bound of work.
++        const int64_t rows = q_in->ne[1];
++        int64_t piece      = rows;
++        const uint64_t bound =
++            mask_in == nullptr ? sd_dart_flash_attention_piece_flops(sd_backend_is(backend, "Vulkan")) : 0;
++        if (bound != 0) {
++            const uint64_t row_flops = 2 * static_cast<uint64_t>(q_in->ne[2]) *
++                                       static_cast<uint64_t>(k_in->ne[0] + v_in->ne[0]) *
++                                       static_cast<uint64_t>(k_in->ne[1]) * static_cast<uint64_t>(q_in->ne[3]);
++            const int64_t fit = static_cast<int64_t>(bound / row_flops);
++            if (fit < rows) {
++                piece = fit >= 64 ? fit / 64 * 64 : std::max<int64_t>(1, fit);
++            }
++        }
++
++        ggml_tensor* out = nullptr;
++        if (piece == rows) {
++            out = attend(q_in);
++        } else {
++            std::vector<ggml_tensor*> parts;
++            for (int64_t i = 0; i < rows; i += piece) {
++                auto part = attend(ggml_ext_slice(runner_ctx, q_in, 1, i, std::min(i + piece, rows), true));
++                if (part == nullptr) {
++                    return nullptr;
++                }
++                parts.push_back(part);
++            }
++            // The output keeps the queries in its third dimension.
++            out = ggml_ext_vec_concat(runner_ctx, parts, 2);
++        }
++        if (out == nullptr) {
+             return nullptr;
+         }
+-        ggml_prec_set_acc(out, GGML_PREC_F32);
+         if (kv_scale != 1.0f) {
+             out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
+         }
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 6fbdb28..3c2ebdd 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -6,6 +6,8 @@
+ #include "core/ggml_extend_backend.h"
+ #include "core/ggml_runner.h"
+ #include "core/ggml_tensor_utils.h"
++#include "core/util.h"
++#include "sd_dart_internal.h"
+ 
+ using namespace sd;
+ 
+@@ -113,6 +115,11 @@ void GGMLRunner::prepare_build_in_tensor_after(ggml_cgraph* gf) {
+ }
+ 
+ ggml_cgraph* GGMLRunner::new_graph_custom(size_t graph_size) {
++    // Split flash attention adds nodes beyond what a model reserves for itself.
++    if (attn_type != SDAttentionType::DEFAULT &&
++        sd_dart_flash_attention_piece_flops(sd_backend_is(runtime_backend, "Vulkan")) != 0) {
++        graph_size = std::max<size_t>(graph_size, MAX_GRAPH_SIZE);
++    }
+     if (weight_adapter) {
+         graph_size += weight_adapter->get_extra_graph_size();
+     }
