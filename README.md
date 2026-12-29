@@ -154,6 +154,43 @@ generation. The drop count includes skipped, invalid, and unread replaced
 frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
 can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
 
+### Image programs
+
+`sd_dart_run_image_program_v1()` runs one of a fixed set of embedded DGL
+programs on a loaded context's own components, so a feature the image options
+cannot express needs no second copy of the model. The caller picks a program
+and names typed inputs; no program text or loader argument crosses the API.
+`sd_dart_wrapper.h` lists each program's inputs.
+
+| Program | Model families |
+| --- | --- |
+| `SD_DART_PROGRAM_PLAIN_TXT2IMG` | `sd1`, `pixart` |
+| `SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG` | `sd1` |
+
+A run has the progress, cancellation, busy refusal, exit wait, failure state
+and result ownership of `sd_dart_generate_image_v2()`. Context LoRA options,
+prompt `<image:>` references, tiling, circular axes and previews do not apply.
+`sd_dart_program_status_v1()` compiles a program without loading a model;
+check it before offering the feature.
+
+The tests compare the plain program with a generation byte for byte on a small
+synthetic PixArt model, changing one of prompt, negative prompt, CFG scale,
+method, scheduler, steps, seed, width, height or eta at a time, and on the
+context's `rng_type` and `prediction`. SD 1.x parity (two samplers) and
+everything the IP-Adapter program does with weights need real weights and are
+opt-in; CI checks its program text.
+
+A context with `embeddings`, or with a `sampler_rng_type` other than its
+`rng_type`, is refused.
+
+The IP-Adapter and vision encoder file headers are checked before any weight
+loads: the adapter must be a classic image projection with floating-point
+tensors whose shapes agree and yield at least one token, and the encoder tensors
+must be floating point or quantized. The same checks run again on the header
+each weight load reads, for a file replaced during a call. A context keeps only
+the last adapter and encoder; both pairs are loaded while it switches. A
+reference longer than 4:1 is center-cropped to 4:1.
+
 ### Image upscaling
 
 | Function | Behavior |

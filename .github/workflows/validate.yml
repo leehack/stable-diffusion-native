@@ -266,6 +266,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_sdxl_text_projection_runtime.py -v
           python3 -m unittest discover -s tests -p test_diffusers_fp16_variant.py -v
           python3 -m unittest discover -s tests -p test_upscaler_wrapper.py -v
+          python3 -m unittest discover -s tests -p test_program_runtime.py -v
         env:
           SD_RUNTIME_API_TARGET: ${{ matrix.target }}
           SD_UPSCALER_TEST_TARGET: ${{ matrix.target }}
@@ -362,6 +363,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_sdxl_text_projection_runtime.py -v
           python3 -m unittest discover -s tests -p test_diffusers_fp16_variant.py -v
           python3 -m unittest discover -s tests -p test_upscaler_wrapper.py -v
+          python3 -m unittest discover -s tests -p test_program_runtime.py -v
         env:
           SD_RUNTIME_API_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"

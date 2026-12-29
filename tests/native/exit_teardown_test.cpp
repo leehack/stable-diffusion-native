@@ -2316,6 +2316,11 @@ sd_status_t sd_dart_progress_restore(sd_ctx_t* context, bool record) {
     return SD_STATUS_OK;
 }
 
+// Programs run inside the same guarded body as the generations below.
+sd_status_t sd_dart_ctx_run_program_impl(sd_ctx_t*, const SdDartProgram&, sd_result_t**) {
+    return SD_STATUS_UNSUPPORTED;
+}
+
 sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* context, bool* control_net) {
     *control_net = false;
     loads_begun.fetch_add(1);

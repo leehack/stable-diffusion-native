@@ -708,9 +708,11 @@ struct RequiredLorasScope {
     RequiredLorasScope& operator=(const RequiredLorasScope&) = delete;
 };
 
-sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
-                             sd_result_t** out, bool loras_required,
-                             const sd_dart_preview_opt_t* preview = nullptr, bool with_preview = false) {
+// Runs `run(entry, result)` with every guarantee of a guarded generation.
+// `record_upstream` is false when `run` records its own failures.
+template <class Run>
+sd_status_t guarded_run(sd_ctx_t* context, sd_result_t** out, bool loras_required,
+                        bool wrapper_context_required, bool record_upstream, Run&& run) {
     Call call(kWorkCall);
     if (out) *out = nullptr;
     if (!call.counted) return SD_STATUS_BUSY;
@@ -741,8 +743,8 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
         return SD_STATUS_GENERATION_FAILED;
     }
 
-    if (with_preview && entry.cancel_fn != cancel_context) {
-        sd_dart_log_load_rejected("Preview generation requires a context created by the native wrapper.");
+    if (wrapper_context_required && entry.cancel_fn != cancel_context) {
+        sd_dart_log_load_rejected("Previews and programs require a context created by the native wrapper.");
         return SD_STATUS_INVALID_ARGUMENT;
     }
     const uint64_t before = sd_dart_log_backend_failures();
@@ -751,9 +753,7 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
     GenerationAdmission admission(sd_ctx_get_dgl_ctx(context), call);
 #endif
     sd_result_t* result = nullptr;
-    const auto status = with_preview
-        ? sd_dart_preview_run(context, options, preview, &result, entry.record_progress)
-        : sd_generate_image(context, options, &result);
+    const sd_status_t status = run(entry, &result);
     if (sd_dart_log_backend_failures() != before) {
         {
             std::lock_guard<std::mutex> lock(registry.mutex);
@@ -766,13 +766,30 @@ sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
     }
     if (status != SD_STATUS_OK) {
         sd_result_free(result);
-        return with_preview ? status : record_upstream_failure(status);
+        return record_upstream ? record_upstream_failure(status) : status;
     }
     *out = result;
     return SD_STATUS_OK;
 }
 
+sd_status_t guarded_generate(sd_ctx_t* context, const sd_img_gen_opt_t* options,
+                             sd_result_t** out, bool loras_required,
+                             const sd_dart_preview_opt_t* preview = nullptr, bool with_preview = false) {
+    return guarded_run(context, out, loras_required, with_preview, !with_preview,
+                       [&](const Entry& entry, sd_result_t** result) {
+                           return with_preview
+                               ? sd_dart_preview_run(context, options, preview, result, entry.record_progress)
+                               : sd_generate_image(context, options, result);
+                       });
+}
+
 }  // namespace
+
+sd_status_t sd_dart_exit_run_program(sd_ctx_t* context, const SdDartProgram& program, sd_result_t** out) {
+    return guarded_run(context, out, false, true, true, [&](const Entry&, sd_result_t** result) {
+        return sd_dart_ctx_run_program_impl(context, program, result);
+    });
+}
 
 bool sd_dart_required_loras_active() {
     return required_loras;

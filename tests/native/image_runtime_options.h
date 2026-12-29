@@ -43,6 +43,22 @@ inline Options image_options(int size, int steps) {
     return options;
 }
 
+// The request of image_options() as owner program inputs.
+inline std::vector<sd_dart_program_input_t> program_inputs(int size, int steps) {
+    const auto text = [](const char* name, const char* value) {
+        return sd_dart_program_input_t{name, SD_DART_PROGRAM_INPUT_STRING, value, 0, 0, nullptr, 0};
+    };
+    const auto integer = [](const char* name, int64_t value) {
+        return sd_dart_program_input_t{name, SD_DART_PROGRAM_INPUT_INT, nullptr, value, 0, nullptr, 0};
+    };
+    const auto number = [](const char* name, double value) {
+        return sd_dart_program_input_t{name, SD_DART_PROGRAM_INPUT_FLOAT, nullptr, 0, value, nullptr, 0};
+    };
+    return {text("prompt", "a lighthouse"), integer("width", size), integer("height", size),
+            integer("seed", 7), integer("steps", steps), number("cfg_scale", 1.0),
+            text("method", "euler"), text("scheduler", "discrete"), number("eta", 0)};
+}
+
 inline Options upscaler_options(const char* model, const char* backend, int tile) {
     Options options(sd_upscaler_opt_create(), sd_opt_free);
     require(sd_opt_set_string(options.get(), "model_path", model));

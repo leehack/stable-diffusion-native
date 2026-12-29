@@ -73,10 +73,10 @@ REAL_MODEL = os.environ.get("SD_EXIT_TEARDOWN_MODEL", "")
 REAL_MODEL_SIZE = os.environ.get("SD_EXIT_TEARDOWN_MODEL_SIZE", "256")
 PREVIEW_MODEL_DIR = os.environ.get("SD_PREVIEW_MODEL_DIR", "")
 PREVIEW_MODEL = "sdxs-512-tinySDdistilled_Q8_0.gguf"
-SCENARIOS = ("idle", "dispose", "free-quit", "cancel", "generate-wait", "load-wait", "late-load",
+SCENARIOS = ("idle", "dispose", "free-quit", "cancel", "generate-wait", "program-wait", "load-wait", "late-load",
              "log", "query-quit")
 # What the others do on a device that cannot compute is load, and free.
-GENERATING_SCENARIOS = ("cancel", "generate-wait")
+GENERATING_SCENARIOS = ("cancel", "generate-wait", "program-wait")
 # `default` lets the runtime pick its device, which is Metal where there is one.
 BACKENDS = ("default", "cpu")
 # Linux covers cooperative shutdown and guarded raw exit after driver discovery.
