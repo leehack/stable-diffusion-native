@@ -36,16 +36,17 @@ def esrgan_shapes():
     return shapes
 
 
-def mosr_shapes(scale=2, *, dim=4, hidden=6, conv_ch=4, kernel=3):
+def mosr_shapes(scale=2, *, dim=4, hidden=6, conv_ch=4, kernel=3, blocks=1):
     shapes = {}
     convolutions(shapes, "gblocks.0", 3, dim)
-    shapes.update({"gblocks.1.norm.weight": (dim,), "gblocks.1.norm.bias": (dim,)})
-    convolutions(shapes, "gblocks.1.fc1", dim, 2 * hidden)
-    convolutions(shapes, "gblocks.1.conv", 1, conv_ch, kernel)
-    convolutions(shapes, "gblocks.1.fc2", hidden, dim)
-    convolutions(shapes, "gblocks.2", dim, 2 * dim)
-    convolutions(shapes, "gblocks.4", 2 * dim, dim)
-    convolutions(shapes, "gblocks.6", dim, dim, 1)
+    for block in range(1, blocks + 1):
+        shapes.update({f"gblocks.{block}.norm.weight": (dim,), f"gblocks.{block}.norm.bias": (dim,)})
+        convolutions(shapes, f"gblocks.{block}.fc1", dim, 2 * hidden)
+        convolutions(shapes, f"gblocks.{block}.conv", 1, conv_ch, kernel)
+        convolutions(shapes, f"gblocks.{block}.fc2", hidden, dim)
+    convolutions(shapes, f"gblocks.{blocks + 1}", dim, 2 * dim)
+    convolutions(shapes, f"gblocks.{blocks + 3}", 2 * dim, dim)
+    convolutions(shapes, f"gblocks.{blocks + 5}", dim, dim, 1)
     convolutions(shapes, "shortcut.block.0", 3, dim)
     convolutions(shapes, "shortcut.block.2", dim, dim)
     convolutions(shapes, "shortcut.conv11", 3, dim, 1)
@@ -163,6 +164,52 @@ class UpscalerWrapperTest(unittest.TestCase):
                 write_safetensors(invalid, shapes)
                 write_safetensors(recovery, mosr_shapes())
                 self.run_scenario("reject-layout", model, str(invalid), str(recovery))
+
+    def assert_refused(self, shapes):
+        model = self.root / "mutable-bounds.safetensors"
+        invalid = self.root / "invalid-bounds.safetensors"
+        recovery = self.root / "recovered-bounds.safetensors"
+        write_safetensors(model, mosr_shapes())
+        write_safetensors(invalid, shapes)
+        write_safetensors(recovery, mosr_shapes())
+        return self.run_scenario("reject-layout", model, str(invalid), str(recovery))
+
+    def test_refuses_absurd_block_counts_and_extents_at_load_and_refresh(self):
+        maximum = 2**31 - 1
+        mosr = mosr_shapes()
+        esrgan = esrgan_shapes()
+        layouts = {
+            "mosr block 5000": {**mosr, "gblocks.5000.x": (1,)},
+            "esrgan block 5000": {**esrgan, "body.5000.x": (1,)},
+            "mosr width": {**mosr, "gblocks.0.weight": (maximum, 3, 0, 0)},
+            "mosr kernel": {**mosr, "gblocks.1.conv.weight": (4, 0, maximum, maximum)},
+            "mosr last index": {**mosr, f"gblocks.{maximum}.x": (1,)},
+            "esrgan last index": {**esrgan, f"body.{maximum}.x": (1,)},
+        }
+        for layout, shapes in layouts.items():
+            with self.subTest(layout=layout):
+                self.assert_refused(shapes)
+
+    def test_block_and_extent_bounds(self):
+        model = self.root / "mosr-128-blocks.safetensors"
+        write_safetensors(model, mosr_shapes(blocks=128))
+        self.run_scenario("exercise", model, "mosr", "2")
+        # Complete files at the other bounds are too large to write, so a detection
+        # refusal is told from the later weight mismatch by its message.
+        mosr = mosr_shapes()
+        esrgan = esrgan_shapes()
+        detection = "unsupported image upscaler weights"
+        self.assertIn(detection, self.assert_refused(mosr_shapes(blocks=129)))
+        for name, at_bound, past_bound in (
+            ("esrgan blocks", {**esrgan, "body.127.x": (1,)}, {**esrgan, "body.128.x": (1,)}),
+            ("dim", {**mosr, "gblocks.0.weight": (4096, 3, 0, 0)},
+             {**mosr, "gblocks.0.weight": (4097, 3, 0, 0)}),
+            ("kernel", {**mosr, "gblocks.1.conv.weight": (4, 0, 4095, 4095)},
+             {**mosr, "gblocks.1.conv.weight": (4, 0, 4097, 4097)}),
+        ):
+            with self.subTest(bound=name):
+                self.assertNotIn(detection, self.assert_refused(at_bound))
+                self.assertIn(detection, self.assert_refused(past_bound))
 
     def test_reports_model_selected_after_replacement(self):
         for scale, cancel in ((1, False), (2, False), (2, True)):
