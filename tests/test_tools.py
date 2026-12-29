@@ -82,6 +82,7 @@ class ApiSymbolsTest(unittest.TestCase):
                 "sd_dart_generate_image_required_loras_v2",
                 "sd_dart_generate_image_v2",
                 "sd_dart_gpu_device_count",
+                "sd_dart_gpu_device_lost",
                 "sd_dart_gpu_device_memory",
                 "sd_dart_graph_split_cuts",
                 "sd_dart_graph_split_set_threshold",

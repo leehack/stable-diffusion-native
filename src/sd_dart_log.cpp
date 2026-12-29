@@ -58,6 +58,8 @@ struct Log {
     // errors[n % kErrors] until message n + kErrors replaces it.
     std::atomic<uint64_t> errors_recorded;
     std::atomic<uint64_t> backend_failures;
+    // Never cleared: ggml cannot recreate a lost device in this process.
+    std::atomic<bool> device_lost;
 
     // The errors have a flag of their own, so that the reason of a failed
     // call never waits behind the other messages or their reader.
@@ -211,6 +213,13 @@ void record(int32_t level, const char* origin, const char* text) {
         state.backend_failures.fetch_add(1);
         level = SD_LOG_ERROR;
     }
+    // ggml-vulkan's report, and vulkan.hpp's "vk::...: ErrorDeviceLost" for a
+    // call it does not report. The name alone can be part of a path.
+    const char* vulkan_error = std::strstr(text, "vk::");
+    if (level >= SD_LOG_ERROR && (std::strstr(text, "ggml_vulkan: device lost on ") != nullptr ||
+                                  (vulkan_error && std::strstr(vulkan_error, ": ErrorDeviceLost")))) {
+        state.device_lost.store(true);
+    }
     const bool wanted   = level >= SD_LOG_INFO + state.level_above_info.load(std::memory_order_relaxed);
     const bool is_error = level >= SD_LOG_ERROR;
     if (!wanted && !is_error) {
@@ -294,6 +303,10 @@ void sd_dart_log_generation_failed() {
 
 void sd_dart_log_load_rejected(const char* reason) {
     record(SD_LOG_ERROR, "", reason);
+}
+
+bool sd_dart_gpu_device_lost(void) {
+    return state.device_lost.load();
 }
 
 void sd_dart_log_enable(void) {

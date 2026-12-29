@@ -560,6 +560,34 @@ SD_API uint64_t sd_dart_graph_split_threshold(void);
 // caller can tell that splitting happened. Process-wide.
 SD_API uint64_t sd_dart_graph_split_cuts(void);
 
+// GPU device loss
+//
+// A driver reset loses the Vulkan device, and ggml cannot create another one
+// in the same process: restart it to use the GPU again. A load that hits the
+// loss returns SD_DART_STATUS_DEVICE_LOST or stable-diffusion.cpp's own
+// failure status. A generation or upscale that hits it fails, unless its result
+// was already complete. Freeing contexts and upscalers stays safe. The latch
+// covers every GPU: after one of several is lost, the others are refused too.
+// After the loss, sd_dart_ctx_create_v2(),
+// sd_dart_ctx_create_intrinsic_tiny_v2(), sd_dart_generate_image_v2(), its
+// required-LoRA and preview forms, sd_dart_run_image_program_v1(),
+// sd_dart_upscaler_create_v1() and sd_dart_upscale_v1() return SD_DART_STATUS_DEVICE_LOST without calling into
+// the GPU. Work placed on the CPU alone still runs: a context or upscaler
+// whose `backend` option is "cpu" and whose `params_backend` option is unset,
+// empty or "cpu".
+//
+// The loss is read from the messages ggml and stable-diffusion.cpp log, so
+// only one that happens after sd_dart_log_enable(), which those wrappers call,
+// is seen. The raw stable-diffusion.h functions and the GPU device memory
+// queries are not guarded.
+
+// The status, which sd_status_t does not name, of a call refused after a loss.
+enum { SD_DART_STATUS_DEVICE_LOST = 15 };
+
+// Whether a GPU device was lost since the process started. Never returns to
+// false. Callable from any thread at any time; it only reads a flag.
+SD_API bool sd_dart_gpu_device_lost(void);
+
 // Log forwarding
 //
 // sd_set_log_callback() calls back on whichever thread logs, the model

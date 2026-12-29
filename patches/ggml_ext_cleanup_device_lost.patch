@@ -1,0 +1,28 @@
+diff --git a/ggml/src/ggml-ext.cpp b/ggml/src/ggml-ext.cpp
+--- a/ggml/src/ggml-ext.cpp
++++ b/ggml/src/ggml-ext.cpp
+@@ -604,11 +604,23 @@ ggml_ext_plan * ggml_ext_plan_create(ggml_backend_t backend, ggml_cgraph * graph
+     return plan.release();
+ }
+ 
++// A lost device has nothing left to wait for, and cleanup still has to run.
++static void ggml_ext_synchronize_for_cleanup(ggml_backend_t backend) {
++    try {
++        ggml_backend_synchronize(backend);
++    } catch (const std::exception & e) {
++        if (std::strstr(e.what(), "ErrorDeviceLost") == nullptr) {
++            throw;
++        }
++        GGML_LOG_ERROR("%s: %s\n", __func__, e.what());
++    }
++}
++
+ void ggml_ext_plan_free(ggml_ext_plan * plan, ggml_backend_buffer_t * workspace) {
+     if (!plan) {
+         return;
+     }
+-    ggml_backend_synchronize(plan->backend);
++    ggml_ext_synchronize_for_cleanup(plan->backend);
+     if (plan->reusable && plan->executed && plan->executor_state) {
+         ggml_ext_replay_store(plan);
+     }
