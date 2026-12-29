@@ -18,7 +18,9 @@ from test_fp8_runtime import write_safetensors as write_fixture_safetensors
 
 SOURCE = REPO_ROOT / "tests/native/program_runtime_test.cpp"
 # Optional real weights: sd15.safetensors, clip-vit-h.safetensors and
-# ip-adapter_sd15.safetensors.
+# ip-adapter_sd15.safetensors. SD_IP_ADAPTER_BACKEND (cpu), _SIZE (256) and
+# _STEPS (4) set the run, and SD_IP_ADAPTER_OUTPUT_DIR (a temporary directory)
+# keeps its images.
 MODEL_DIR = os.environ.get("SD_IP_ADAPTER_MODEL_DIR", "")
 
 

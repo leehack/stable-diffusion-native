@@ -412,7 +412,8 @@ void ip_adapter(char** argv, int argc) {
     const char* backend = argv[5];
     const int size = std::atoi(argv[6]);
     const int steps = std::atoi(argv[7]);
-    const std::string out = argv[8];
+    // Loads log resolved paths, and the file swaps below match on them.
+    const std::string out = std::filesystem::canonical(argv[8]).string();
     auto options = image_test::context_options(model, backend);
     image_test::require(sd_opt_set_bool(options.get(), "eager_load", true));
     sd_ctx_t* context = nullptr;
