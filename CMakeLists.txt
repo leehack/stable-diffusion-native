@@ -158,6 +158,7 @@ sd_native_carry_patch(flash_attention_split.patch src/core/compute_workspace.cpp
     src/core/ggml_extend.cpp src/core/ggml_runner.cpp)
 sd_native_carry_patch(weight_cleanup_device_lost.patch
     src/weights/weight_transfer.cpp src/weights/prefetch_job.cpp)
+sd_native_carry_patch(residency_cleanup_device_lost.patch src/weights/residency.cpp)
 sd_native_carry_patch(ggml_ext_cleanup_device_lost.patch TARGET ggml-base ggml/src/ggml-ext.cpp)
 if(APPLE)
     # Preserve the original source and log line numbers in non-Apple binaries.

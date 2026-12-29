@@ -7,6 +7,7 @@
 #include "image_runtime_options.h"
 
 #include <atomic>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
@@ -75,15 +76,68 @@ void check_after_loss(const char* model) {
     sd_dart_exit_free(context);
 }
 
+uint64_t newest_log() {
+    char text[SD_DART_LOG_TEXT_SIZE];
+    uint64_t newest = 0;
+    for (uint64_t next = 0; (next = sd_dart_log_read(newest, text, sizeof(text), nullptr, nullptr)) != 0;) {
+        newest = next;
+    }
+    return newest;
+}
+
+// A copy of merged weights that the loss stopped must not be kept as cached.
+void check_nothing_cached_after_loss(uint64_t after) {
+    char text[SD_DART_LOG_TEXT_SIZE];
+    bool lost = false;
+    while ((after = sd_dart_log_read(after, text, sizeof(text), nullptr, nullptr)) != 0) {
+        lost = lost || std::strstr(text, "device lost") || std::strstr(text, "ErrorDeviceLost");
+        if (lost) CHECK(!std::strstr(text, "of merged LoRA weights in RAM"));
+    }
+    CHECK(lost);
+}
+
 int finish() {
     CHECK(sd_dart_exit_tracked_count() == 0);
     std::printf("survived hit=%d\n", hit());
     return 0;
 }
 
+// What "wide:<lora>:<weights>:<budget>:<state>" combines.
+struct Combination {
+    std::string lora, weights, budget, state;
+};
+
+Combination combination() {
+    // A cold first generation that merges a LoRA into weights kept in RAM.
+    if (scenario == "lora-ram") return {"merge", "ram", "full", "cold"};
+    if (scenario.rfind("wide:", 0) != 0) return {};
+    std::vector<std::string> parts;
+    for (size_t start = 5, end = 0; end != std::string::npos; start = end + 1) {
+        end = scenario.find(':', start);
+        parts.push_back(scenario.substr(start, end - start));
+    }
+    CHECK(parts.size() == 4);
+    return {parts[0], parts[1], parts[2], parts[3]};
+}
+
 int run_context(const char* model, const char* lora) {
-    auto options = image_test::context_options(model, "default", true);
-    auto request = image_test::image_options(64, 2);
+    auto options       = image_test::context_options(model, "default", true);
+    auto request       = image_test::image_options(64, 2);
+    const auto combine = combination();
+    if (combine.lora == "merge" || combine.lora == "runtime") {
+        image_test::require(sd_opt_set_string(options.get(), "lora_apply_mode",
+                                              combine.lora == "merge" ? "merge" : "at_runtime"));
+        const sd_lora_t adapter{false, 1.0f, lora};
+        image_test::require(sd_opt_set_loras(request.get(), "loras", &adapter, 1));
+        sd_dart_log_set_level(SD_LOG_DEBUG);
+    }
+    if (combine.weights == "ram" || combine.weights == "disk") {
+        image_test::require(sd_opt_set_string(options.get(), "params_backend",
+                                              combine.weights == "ram" ? "cpu" : "disk"));
+    }
+    if (combine.budget == "streaming") {
+        image_test::require(sd_opt_set_string(options.get(), "max_vram", "0.008"));
+    }
     const bool eager = scenario == "load-eager" || scenario == "eager";
     if (eager) image_test::require(sd_opt_set_bool(options.get(), "eager_load", true));
     // A budget below the model's size streams its weights. Weights kept in RAM
@@ -116,10 +170,25 @@ int run_context(const char* model, const char* lora) {
         return finish();
     }
     CHECK(status == SD_STATUS_OK);
-    const bool warm = !load && scenario != "cold" && scenario != "eager";
+    const bool warm = !load && scenario != "cold" && scenario != "eager" && combine.state != "cold";
     Pixels expected;
     if (warm) CHECK(generate(context, request.get(), &expected) == SD_STATUS_OK);
     if (scenario == "cuts") CHECK(sd_dart_graph_split_cuts() > 0);
+    if (combine.state == "cancelled") {
+        uint64_t before = 0;
+        sd_dart_progress_read(0, nullptr, 0, &before);
+        std::thread cancel([context, before] {
+            for (uint64_t latest = before; latest == before; std::this_thread::yield()) {
+                sd_dart_progress_read(0, nullptr, 0, &latest);
+            }
+            sd_dart_cancel_generation(context, SD_CANCEL_ALL);
+        });
+        sd_result_t* result = nullptr;
+        sd_dart_generate_image_v2(context, request.get(), &result);
+        sd_result_free(result);
+        cancel.join();
+    }
+    const uint64_t logged = newest_log();
 
     if (!load) arm();
     std::atomic<bool> generated{false};
@@ -151,7 +220,10 @@ int run_context(const char* model, const char* lora) {
         return 0;
     }
     sd_dart_exit_free(context);
-    if (hit()) check_after_loss(model);
+    if (hit()) {
+        check_nothing_cached_after_loss(logged);
+        check_after_loss(model);
+    }
     return finish();
 }
 

@@ -1,0 +1,43 @@
+diff --git a/src/weights/residency.cpp b/src/weights/residency.cpp
+--- a/src/weights/residency.cpp
++++ b/src/weights/residency.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <cstring>
+ #include <iterator>
+ #include <mutex>
+ #include <set>
+@@ -515,7 +516,14 @@ namespace sd::weights {
+         if (bytes == SIZE_MAX || !(spill ? ensure_host_capacity(bytes, {}, true, 0, HostCapacityPolicy::Optional)
+                                          : fits_host_capacity(bytes, true, 0, available)))
+             return !spill;
+-        host->buffer = copy_weights(host_buft, block.compute_backend, copies, bytes);
++        try {
++            host->buffer = copy_weights(host_buft, block.compute_backend, copies, bytes);
++        } catch (const std::exception& error) {
++            // Eviction also runs from a session's destructor, and a lost device has nothing left to save.
++            if (std::strstr(error.what(), "ErrorDeviceLost") == nullptr)
++                throw;
++            LOG_ERROR("weight residency could not keep merged LoRA weights: %s", error.what());
++        }
+         if (!host->buffer) {
+             return !spill;
+         }
+@@ -1525,7 +1533,14 @@ namespace sd::weights {
+                 stale_compute.push_back(block.get());
+         }
+         for (auto* block : stale_compute) {
+-            ggml_backend_synchronize(block->compute_backend);
++            // Lease destructors drop a failed merge through here.
++            try {
++                ggml_backend_synchronize(block->compute_backend);
++            } catch (const std::exception& error) {
++                if (std::strstr(error.what(), "ErrorDeviceLost") == nullptr)
++                    throw;
++                LOG_ERROR("weight residency invalidation: %s", error.what());
++            }
+             store_.release_compute(block);
+         }
+         std::vector<ParamsStorageBlock*> stale_storage;

@@ -8,9 +8,12 @@ CPU, free everything and exit.
 
     SD_DEVICE_LOST_TARGET=<target>  a built Linux Vulkan target
     SD_DEVICE_LOST_STRIDE=<n>       try every nth call only; 1 by default
+    SD_DEVICE_LOST_WIDE=1           also combine LoRA mode, weight placement,
+                                    max_vram and the context's history
     GGML_VK_VISIBLE_DEVICES=0       for lavapipe, which ggml skips otherwise
 """
 
+import itertools
 import json
 import os
 import subprocess
@@ -26,6 +29,7 @@ from test_upscaler_wrapper import esrgan_shapes, write_safetensors
 NATIVE = REPO_ROOT / "tests" / "native"
 TARGET = os.environ.get("SD_DEVICE_LOST_TARGET", "")
 STRIDE = int(os.environ.get("SD_DEVICE_LOST_STRIDE", "1"))
+WIDE = bool(os.environ.get("SD_DEVICE_LOST_WIDE"))
 LAYER = "VK_LAYER_SD_TEST_device_lost"
 # No scenario makes this many submits or fence waits.
 LIMIT = 2000
@@ -118,6 +122,19 @@ class DeviceLostRuntimeTest(unittest.TestCase):
 
     def test_generation_with_lora_and_vae_tiling(self) -> None:
         self.sweep("features", str(self.lora))
+
+    def test_first_generation_merging_a_lora_into_weights_in_ram(self) -> None:
+        self.sweep("lora-ram", str(self.lora))
+
+    @unittest.skipUnless(WIDE, "set SD_DEVICE_LOST_WIDE=1 for every combination")
+    def test_combinations(self) -> None:
+        # max_vram takes weights on the GPU only: the wrapper refuses it otherwise.
+        placements = (("gpu", "full"), ("gpu", "streaming"), ("ram", "full"), ("disk", "full"))
+        for lora, (weights, budget), state in itertools.product(
+                ("merge", "runtime", "none"), placements, ("cold", "warm", "cancelled")):
+            scenario = f"wide:{lora}:{weights}:{budget}:{state}"
+            with self.subTest(scenario=scenario):
+                self.sweep(scenario, str(self.lora))
 
     def test_cancelled_generation(self) -> None:
         self.sweep("cancel")
