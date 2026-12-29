@@ -104,7 +104,8 @@ SD_API size_t sd_dart_progress_read(uint64_t after,
 // whatever the registry holds.
 //
 // A call in flight is the time a thread spends inside one of those calls,
-// sd_dart_generate_image_v2() or sd_dart_upscale_v1(), or between
+// sd_dart_generate_image_v2(), sd_dart_run_image_program_v1() or
+// sd_dart_upscale_v1(), or between
 // sd_dart_exit_call_begin() and sd_dart_exit_call_end().
 //
 // The wait ends when the calls do, and it has two bounds:
@@ -242,6 +243,68 @@ SD_API sd_status_t sd_dart_generate_image_v2(sd_ctx_t* ctx,
 SD_API sd_status_t sd_dart_generate_image_required_loras_v2(sd_ctx_t* ctx,
                                                            const sd_img_gen_opt_t* options,
                                                            sd_result_t** result_out);
+
+// Owner programs
+//
+// A fixed set of embedded DGL programs that run on a loaded context's own
+// components. The caller chooses a program and names its inputs; it supplies
+// no program text.
+enum sd_dart_program_t {
+    // Text to image as sd_generate_image() does it for a plain request.
+    // Model families sd1 and pixart.
+    SD_DART_PROGRAM_PLAIN_TXT2IMG = 0,
+    // IP-Adapter image-prompt conditioning, model family sd1.
+    SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG = 1,
+};
+
+enum sd_dart_program_input_kind_t {
+    SD_DART_PROGRAM_INPUT_STRING = 0,
+    SD_DART_PROGRAM_INPUT_INT = 1,
+    SD_DART_PROGRAM_INPUT_FLOAT = 2,
+    SD_DART_PROGRAM_INPUT_TENSOR = 3,
+};
+
+// One named input. Only the field of its kind is read: `string`, `integer`,
+// `number`, or `tensors[0]` with a `tensor_count` of 1. The call copies
+// strings and retains tensors.
+typedef struct {
+    const char* name;
+    int32_t kind;  // sd_dart_program_input_kind_t
+    const char* string;
+    int64_t integer;
+    double number;
+    const sd_tensor_t* const* tensors;
+    size_t tensor_count;
+} sd_dart_program_input_t;
+
+// Every program requires prompt (string), width and height (int, 64 to 4096,
+// multiples of what the model needs), steps (int, 1 to 200), seed (int, 0 or
+// more), cfg_scale (float, 0 to 100), method and scheduler (string) and eta
+// (float, 0 to 100). negative_prompt (string) is optional. The IP-Adapter
+// program also requires ip_vision_path and ip_adapter_path (string),
+// ip_reference (U8 RGB tensor [3, width, height], each side at most 4096) and
+// ip_strength (float, 0 to 2). A reference more than four times as long as it
+// is wide, or the reverse, is cropped to that ratio around its middle.
+
+// SD_STATUS_OK when the program compiles on this runtime,
+// SD_STATUS_INVALID_ARGUMENT for an unknown id. Loads no model. Blocks after
+// teardown.
+SD_API sd_status_t sd_dart_program_status_v1(int32_t program);
+
+// Runs a program inside a tracked call, with the progress, cancellation, busy
+// refusal, exit wait, failure state and result ownership of
+// sd_dart_generate_image_v2(). Needs a context from sd_dart_ctx_create_v2().
+// Returns SD_STATUS_UNSUPPORTED for a model family the program does not take
+// and for a context with `embeddings`, which programs do not apply.
+// Model files a program names are checked before they load, and again in the
+// header each weight load reads. The context keeps the last adapter and vision
+// encoder a run used and releases the others when it ends; while switching,
+// both are loaded.
+// Required-LoRA checks, the LoRA cache bound and previews do not apply.
+// Failure clears result_out; see sd_dart_last_error(). Blocks after teardown.
+SD_API sd_status_t sd_dart_run_image_program_v1(sd_ctx_t* ctx, int32_t program,
+                                               const sd_dart_program_input_t* inputs, size_t input_count,
+                                               sd_result_t** result_out);
 
 enum sd_dart_preview_mode_t {
     SD_DART_PREVIEW_MODE_PROJ = 1,
@@ -507,8 +570,8 @@ SD_API uint64_t sd_dart_graph_split_cuts(void);
 // covers every GPU: after one of several is lost, the others are refused too.
 // After the loss, sd_dart_ctx_create_v2(),
 // sd_dart_ctx_create_intrinsic_tiny_v2(), sd_dart_generate_image_v2(), its
-// required-LoRA and preview forms, sd_dart_upscaler_create_v1() and
-// sd_dart_upscale_v1() return SD_DART_STATUS_DEVICE_LOST without calling into
+// required-LoRA and preview forms, sd_dart_run_image_program_v1(),
+// sd_dart_upscaler_create_v1() and sd_dart_upscale_v1() return SD_DART_STATUS_DEVICE_LOST without calling into
 // the GPU. Work placed on the CPU alone still runs: a context or upscaler
 // whose `backend` option is "cpu" and whose `params_backend` option is unset,
 // empty or "cpu".

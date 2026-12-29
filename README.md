@@ -154,6 +154,43 @@ generation. The drop count includes skipped, invalid, and unread replaced
 frames. Slot reuse prefers unused storage, then the earliest released slot. Image preview polling
 can copy up to 256 KiB per call. Bind it as a non-leaf Dart FFI call.
 
+### Image programs
+
+`sd_dart_run_image_program_v1()` runs one of a fixed set of embedded DGL
+programs on a loaded context's own components, so a feature the image options
+cannot express needs no second copy of the model. The caller picks a program
+and names typed inputs; no program text or loader argument crosses the API.
+`sd_dart_wrapper.h` lists each program's inputs.
+
+| Program | Model families |
+| --- | --- |
+| `SD_DART_PROGRAM_PLAIN_TXT2IMG` | `sd1`, `pixart` |
+| `SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG` | `sd1` |
+
+A run has the progress, cancellation, busy refusal, exit wait, failure state
+and result ownership of `sd_dart_generate_image_v2()`. Context LoRA options,
+prompt `<image:>` references, tiling, circular axes and previews do not apply.
+`sd_dart_program_status_v1()` compiles a program without loading a model;
+check it before offering the feature.
+
+The tests compare the plain program with a generation byte for byte on a small
+synthetic PixArt model, changing one of prompt, negative prompt, CFG scale,
+method, scheduler, steps, seed, width, height or eta at a time, and on the
+context's `rng_type` and `prediction`. SD 1.x parity (two samplers) and
+everything the IP-Adapter program does with weights need real weights and are
+opt-in; CI checks its program text.
+
+A context with `embeddings`, or with a `sampler_rng_type` other than its
+`rng_type`, is refused.
+
+The IP-Adapter and vision encoder file headers are checked before any weight
+loads: the adapter must be a classic image projection with floating-point
+tensors whose shapes agree and yield at least one token, and the encoder tensors
+must be floating point or quantized. The same checks run again on the header
+each weight load reads, for a file replaced during a call. A context keeps only
+the last adapter and encoder; both pairs are loaded while it switches. A
+reference longer than 4:1 is center-cropped to 4:1.
+
 ### Image upscaling
 
 | Function | Behavior |
@@ -194,7 +231,7 @@ A driver reset loses the device, and ggml cannot create another one in the
 same process. A load that hits the loss returns 15 or upstream's status, and a
 generation or upscale that hits it fails unless its result was already complete.
 The latch covers every GPU, also when only one of several was lost. After
-it, the wrapper's create, generate and upscale calls return
+it, the wrapper's create, generate, image program and upscale calls return
 `SD_DART_STATUS_DEVICE_LOST` (15, not named by `sd_status_t`) without calling
 into the GPU, so restart the process to use the GPU again. A context or
 upscaler with `backend` `cpu`, and `params_backend` unset, empty or `cpu`,
@@ -769,9 +806,10 @@ has the same `vm_allocate` code, and
 Metal builds keep the unbatched CFG guard for the
 [batch-2 GROUP_NORM defect](https://github.com/leejet/stable-diffusion.cpp/issues/2149).
 
-[FLUX.2 klein 4B](docs/flux2_klein_qualification.md) and
-[Chroma1-HD Q4_K_M](docs/chroma1_hd_qualification.md) record macOS arm64 Metal
-text-to-image on the published `v0.5.0-6` runtime.
+[FLUX.2 klein 4B](docs/flux2_klein_qualification.md),
+[Chroma1-HD Q4_K_M](docs/chroma1_hd_qualification.md) and
+[PixArt-Σ XL-2 1024-MS](docs/pixart_sigma_qualification.md) record macOS arm64
+Metal text-to-image on the published `v0.5.0-6` runtime.
 
 Earlier qualification records cover
 [1104](docs/upstream_1104_qualification.md),

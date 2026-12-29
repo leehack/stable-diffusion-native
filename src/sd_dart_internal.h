@@ -2,6 +2,10 @@
 #define SD_DART_INTERNAL_H
 
 #include <cstdint>
+#include <memory>
+#include <string>
+#include <variant>
+#include <vector>
 #include "stable-diffusion.h"
 
 struct ggml_cgraph;
@@ -13,6 +17,45 @@ void sd_dart_ctx_settings_impl(const sd_ctx_t* ctx, bool* max_vram, bool* auto_f
                                bool* params_backend, bool* backend);
 void sd_dart_ctx_require_intrinsic_tiny_impl(sd_ctx_t* ctx);
 sd_status_t sd_dart_ctx_prepare_components_impl(sd_ctx_t* ctx, bool* control_net_out);
+// An owner program and its validated inputs, rendered and run by
+// patches/ctx_run_program_v1.patch.
+struct SdDartProgramResource {
+    const char* variable;
+    const char* loader;
+    const char* path_variable;
+    bool vision;  // loads on the CLIP vision backend, without a model family
+};
+struct SdDartProgram {
+    std::vector<std::string> families;
+    std::vector<SdDartProgramResource> resources;
+    std::vector<std::pair<std::string, std::variant<std::string, int64_t, double>>> values;
+    std::vector<std::pair<std::string, const sd_tensor_t*>> tensors;
+    const char* body = nullptr;
+    std::string invalid;  // why the inputs were refused
+    // Why the model files are refused for this upstream SDVersion, or empty.
+    // Runs before anything is loaded and before the family check.
+    std::string (*check_files)(const SdDartProgram& program, int version) = nullptr;
+    // Tensors the runner created for `tensors`, such as a cropped reference.
+    std::vector<std::shared_ptr<sd_tensor_t>> owned;
+};
+std::string sd_dart_check_ip_adapter_files(const SdDartProgram& program, int version);
+
+class ModelLoader;
+
+// While one lives, the loaders of this thread check the header they are about
+// to read weights by, as a file can change after the check above.
+struct SdDartCheckedLoads {
+    SdDartCheckedLoads();
+    ~SdDartCheckedLoads();
+    SdDartCheckedLoads(const SdDartCheckedLoads&) = delete;
+    // Why a load was refused, or empty.
+    std::string refusal() const;
+};
+// Empty when accepted, or when no program is running.
+std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision);
+sd_status_t sd_dart_ctx_run_program_impl(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);
+sd_status_t sd_dart_program_compile_impl(const SdDartProgram& program);
+sd_status_t sd_dart_exit_run_program(sd_ctx_t* ctx, const SdDartProgram& program, sd_result_t** out);
 void sd_dart_upscaler_cancel_impl(sd_upscaler_t* upscaler);
 bool sd_dart_upscaler_architecture_impl(const sd_upscaler_t* upscaler, char* out, size_t capacity);
 sd_status_t sd_dart_upscale_impl(sd_upscaler_t* upscaler, const sd_upscale_opt_t* options,
