@@ -753,6 +753,8 @@ Metal builds keep the unbatched CFG guard for the
 
 [FLUX.2 klein 4B](docs/flux2_klein_qualification.md) records macOS arm64
 Metal text-to-image on the published `v0.5.0-6` runtime.
+[PixArt-Σ XL-2 1024-MS](docs/pixart_sigma_qualification.md) records the same
+platform and runtime.
 
 Earlier qualification records cover
 [1104](docs/upstream_1104_qualification.md),
