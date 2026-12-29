@@ -60,6 +60,8 @@ python3 tools/build.py build --target <target>
 python3 tools/validate_artifacts.py <target>
 ```
 
+- Docs-only PRs run the validation scope tests on Ubuntu. If a build, tool,
+  or test starts consuming a Markdown file, keep that path in full validation.
 - `tests/test_progress_stress.py` needs a Dart SDK on `PATH` and skips without
   one; CI runs it with 25 runs per configuration. Run it after any change to
   `src/`.
