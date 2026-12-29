@@ -136,6 +136,12 @@ class DeviceLostRuntimeTest(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.sweep(scenario, str(self.lora))
 
+    def test_image_program(self) -> None:
+        self.sweep("program")
+
+    def test_first_image_program(self) -> None:
+        self.sweep("program-cold")
+
     def test_cancelled_generation(self) -> None:
         self.sweep("cancel")
 

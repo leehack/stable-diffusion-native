@@ -57,7 +57,14 @@ Pixels pixels_of(const sd_result_t* result) {
 
 sd_status_t generate(sd_ctx_t* context, const sd_opt_t* request, Pixels* pixels = nullptr) {
     sd_result_t* result = nullptr;
-    const auto status   = sd_dart_generate_image_v2(context, request, &result);
+    sd_status_t status;
+    if (scenario.rfind("program", 0) == 0) {
+        const auto inputs = image_test::program_inputs(64, 2);
+        status            = sd_dart_run_image_program_v1(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, inputs.data(),
+                                                         inputs.size(), &result);
+    } else {
+        status = sd_dart_generate_image_v2(context, request, &result);
+    }
     CHECK((result != nullptr) == (status == SD_STATUS_OK));
     if (pixels) *pixels = pixels_of(result);
     sd_result_free(result);
@@ -170,7 +177,8 @@ int run_context(const char* model, const char* lora) {
         return finish();
     }
     CHECK(status == SD_STATUS_OK);
-    const bool warm = !load && scenario != "cold" && scenario != "eager" && combine.state != "cold";
+    const bool warm = !load && scenario != "cold" && scenario != "eager" && scenario != "program-cold" &&
+                      combine.state != "cold";
     Pixels expected;
     if (warm) CHECK(generate(context, request.get(), &expected) == SD_STATUS_OK);
     if (scenario == "cuts") CHECK(sd_dart_graph_split_cuts() > 0);
