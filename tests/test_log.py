@@ -22,8 +22,9 @@ SOURCES = [
 INCLUDE_DIRS = [REPO_ROOT / "src", UPSTREAM / "include", UPSTREAM / "ggml" / "include"]
 COMPILER = os.environ.get("CXX") or shutil.which("c++")
 SANITIZERS = ("address", "thread")
-# ggml-vulkan's own report, and what vulkan.hpp's exception says.
-DEVICE_LOST = ("ggml - ggml_vulkan: device lost on Radeon", "vk::Device::waitForFences: ErrorDeviceLost")
+# ggml-vulkan's own report, and what vulkan.hpp's exception says, alone or quoted.
+DEVICE_LOST = ("ggml - ggml_vulkan: device lost on Radeon", "vk::Device::waitForFences: ErrorDeviceLost",
+               "load tensors failed: vk::Queue::submit: ErrorDeviceLost")
 SANITIZER_ENV = {
     # The `exit` run leaves threads behind on purpose.
     "ASAN_OPTIONS": "detect_leaks=0",

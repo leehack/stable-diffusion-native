@@ -682,6 +682,8 @@ static sd_status_t create_context(const sd_ctx_opt_t* options, sd_ctx_t** out, b
     if (prepared != SD_STATUS_OK) {
         return record_upstream_failure(prepared);
     }
+    // A load can finish although the device was lost under it.
+    if (refused_on_lost_device(cpu_backend)) return kDeviceLost;
     if (!insert(context, free_context, cancel_context, SD_DART_EXIT_STAGE_CONTEXT, control_net, record_progress,
                 {}, cpu_backend)) {
         return SD_STATUS_BUSY;
@@ -871,6 +873,7 @@ sd_status_t sd_dart_upscaler_create_v1(const sd_upscaler_opt_t* options, sd_upsc
         const auto registration = sd_upscaler_set_progress_callback(
             upscaler, sd_dart_upscaler_progress_record, reinterpret_cast<void*>(info.id), &progress);
         if (registration != SD_STATUS_OK) return record_upstream_failure(registration);
+        if (refused_on_lost_device(cpu_backend)) return kDeviceLost;
         if (!insert(upscaler, free_upscaler, cancel_upscaler, SD_DART_EXIT_STAGE_CONTEXT,
                     false, false, info, cpu_backend
 #if SD_DART_EXIT_ON_LINUX

@@ -213,10 +213,11 @@ void record(int32_t level, const char* origin, const char* text) {
         state.backend_failures.fetch_add(1);
         level = SD_LOG_ERROR;
     }
-    // ggml-vulkan's report, and what the vk::DeviceLostError of a call it does
-    // not report says.
+    // ggml-vulkan's report, and vulkan.hpp's "vk::...: ErrorDeviceLost" for a
+    // call it does not report. The name alone can be part of a path.
+    const char* vulkan_error = std::strstr(text, "vk::");
     if (level >= SD_LOG_ERROR && (std::strstr(text, "ggml_vulkan: device lost on ") != nullptr ||
-                                  std::strstr(text, "ErrorDeviceLost") != nullptr)) {
+                                  (vulkan_error && std::strstr(vulkan_error, ": ErrorDeviceLost")))) {
         state.device_lost.store(true);
     }
     const bool wanted   = level >= SD_LOG_INFO + state.level_above_info.load(std::memory_order_relaxed);

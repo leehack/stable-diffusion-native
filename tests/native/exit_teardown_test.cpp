@@ -1560,6 +1560,35 @@ int test_device_lost() {
     return 0;
 }
 
+// The load finishes, but the device was lost under it.
+int test_device_lost_during_load() {
+    constexpr auto kLost = static_cast<sd_status_t>(SD_DART_STATUS_DEVICE_LOST);
+    hold_load = +[] {
+        upstream_log(SD_LOG_ERROR, "ggml - ggml_vulkan: device lost on GPU");
+        return true;
+    };
+    sd_ctx_opt_t gpu{};
+    sd_ctx_t* context = nullptr;
+    const int freed   = contexts_freed.load();
+    CHECK(sd_dart_ctx_create_v2(&gpu, &context) == kLost);
+    CHECK(context == nullptr && contexts_freed.load() == freed + 1);
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    return 0;
+}
+
+int test_device_lost_during_upscaler_load() {
+    constexpr auto kLost = static_cast<sd_status_t>(SD_DART_STATUS_DEVICE_LOST);
+    upscaler_creation_probe = +[](sd_upscaler_t*) {
+        upstream_log(SD_LOG_ERROR, "ggml - ggml_vulkan: device lost on GPU");
+    };
+    sd_upscaler_opt_t params{};
+    sd_upscaler_t* upscaler = nullptr;
+    CHECK(sd_dart_upscaler_create_v1(&params, &upscaler) == kLost);
+    CHECK(upscaler == nullptr && upscaler_freed);
+    CHECK(sd_dart_exit_tracked_count() == 0);
+    return 0;
+}
+
 int test_guarded_upscaler() {
     CHECK(sd_dart_exit_tracked_count() == 0);
     sd_upscaler_opt_t params{};
@@ -2677,6 +2706,8 @@ int main(int argc, char** argv) {
         {"generation-backend-failure", test_generation_backend_failure},
         {"guarded-upscaler", test_guarded_upscaler},
         {"device-lost", test_device_lost},
+        {"device-lost-during-load", test_device_lost_during_load},
+        {"device-lost-during-upscaler-load", test_device_lost_during_upscaler_load},
         {"upscaler-create-in-flight", test_upscaler_create_in_flight},
         {"upscale-in-flight", test_upscale_in_flight},
         {"generation-without-images", test_generation_requires_output},

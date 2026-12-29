@@ -131,6 +131,8 @@ void test_device_lost(const char* text) {
     log(SD_LOG_ERROR, "ggml - ggml_vulkan: waitForFences error during serialized submission");
     log(SD_LOG_WARN, "ggml - ggml_vulkan: device lost on a warning line");
     log(SD_LOG_INFO, "loading /models/ErrorDeviceLost.safetensors");
+    log(SD_LOG_ERROR, "failed to open /models/ErrorDeviceLost/model.safetensors");
+    log(SD_LOG_ERROR, "vk::Queue::submit failed for /models/ErrorDeviceLost.safetensors");
     CHECK(!sd_dart_gpu_device_lost());
     log(SD_LOG_ERROR, text);
     CHECK(sd_dart_gpu_device_lost());
