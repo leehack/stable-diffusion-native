@@ -1,0 +1,102 @@
+diff --git a/src/model/upscaler/mosr.hpp b/src/model/upscaler/mosr.hpp
+--- a/src/model/upscaler/mosr.hpp
++++ b/src/model/upscaler/mosr.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_UPSCALER_MOSR_HPP__
+ 
+ #include <algorithm>
++#include <climits>
+ #include <cmath>
+ #include <map>
+ #include <string>
+@@ -31,12 +32,18 @@
+     int conv_ch     = 64;
+     int kernel_size = 7;
+ 
++    // Shipped models have at most 24 blocks, 64 features and a 7x7 kernel. Past these
++    // limits ggml aborts on its parameter pool or on a tensor's element count.
++    static constexpr int max_blocks = 128;
++    static constexpr int max_extent = 4096;
++
+     bool is_valid() const {
+         // The upscaler feeds RGB tiles, so only 3-channel models are usable.
+         // The grouped branch needs channels, and padding kernel_size / 2
+         // preserves the spatial size of the other gated branches only for odd kernels.
+-        return in_ch == 3 && scale > 0 && n_block > 0 && dim > 0 &&
+-               conv_ch > 0 && conv_ch <= hidden && kernel_size % 2 == 1;
++        return in_ch == 3 && scale > 0 && n_block > 0 && n_block <= max_blocks &&
++               dim > 0 && dim <= max_extent && conv_ch > 0 && conv_ch <= hidden &&
++               kernel_size % 2 == 1 && kernel_size <= max_extent;
+     }
+ 
+     static MoSRConfig detect_from_weights(const String2TensorStorage& tensor_storage_map,
+@@ -73,7 +80,7 @@
+             }
+             try {
+                 int idx = std::stoi(name.substr(gblocks_prefix.size(), pos - gblocks_prefix.size()));
+-                seq_len = std::max(seq_len, idx + 1);
++                seq_len = std::max(seq_len, idx < INT_MAX ? idx + 1 : idx);
+             } catch (...) {
+             }
+         }
+diff --git a/src/model/upscaler/esrgan.hpp b/src/model/upscaler/esrgan.hpp
+--- a/src/model/upscaler/esrgan.hpp
++++ b/src/model/upscaler/esrgan.hpp
+@@ -2,6 +2,7 @@
+ #define __SD_MODEL_UPSCALER_ESRGAN_HPP__
+ 
+ #include <algorithm>
++#include <climits>
+ #include <map>
+ #include <string>
+ #include <utility>
+@@ -28,6 +29,13 @@
+     int num_feat    = 64;
+     int num_grow_ch = 32;
+ 
++    // Shipped models have at most 23 blocks. ggml aborts when the blocks outgrow its parameter pool.
++    static constexpr int max_blocks = 128;
++
++    bool is_valid() const {
++        return num_block <= max_blocks;
++    }
++
+     static ESRGANConfig detect_from_weights(const String2TensorStorage& tensor_storage_map,
+                                             const std::string& prefix = "") {
+         ESRGANConfig config;
+@@ -52,7 +60,7 @@
+             }
+             try {
+                 int idx            = std::stoi(name.substr(body_prefix.size(), pos - body_prefix.size()));
+-                detected_num_block = std::max(detected_num_block, idx + 1);
++                detected_num_block = std::max(detected_num_block, idx < INT_MAX ? idx + 1 : idx);
+             } catch (...) {
+             }
+         }
+@@ -234,8 +242,11 @@
+            const String2TensorStorage& tensor_storage_map      = {},
+            std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+         : GGMLRunner(backend, weight_manager),
+-          config(ESRGANConfig::detect_from_weights(tensor_storage_map)),
+-          rrdb_net(std::make_unique<RRDBNet>(config)) {
++          config(ESRGANConfig::detect_from_weights(tensor_storage_map)) {
++        if (!config.is_valid()) {
++            return;
++        }
++        rrdb_net = std::make_unique<RRDBNet>(config);
+         rrdb_net->init(params_ctx, tensor_storage_map, "");
+     }
+ 
+diff --git a/src/model/upscaler/scale.cpp b/src/model/upscaler/scale.cpp
+--- a/src/model/upscaler/scale.cpp
++++ b/src/model/upscaler/scale.cpp
+@@ -15,7 +15,8 @@
+         if (first == tensors.end() || last == tensors.end() || !tensors.count("body.0.rdb1.conv1.weight") ||
+             first->second.n_dims != 4 || last->second.n_dims != 4 || first->second.ne[2] != 3 || last->second.ne[3] != 3)
+             return {};
+-        return {Architecture::ESRGAN, ESRGANConfig::detect_from_weights(tensors).scale};
++        const auto config = ESRGANConfig::detect_from_weights(tensors);
++        return config.is_valid() ? Description{Architecture::ESRGAN, config.scale} : Description{};
+     }
+ 
+     int probe_scale(const std::string& path) {
