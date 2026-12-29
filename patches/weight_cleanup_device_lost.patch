@@ -1,0 +1,68 @@
+diff --git a/src/weights/weight_transfer.cpp b/src/weights/weight_transfer.cpp
+--- a/src/weights/weight_transfer.cpp
++++ b/src/weights/weight_transfer.cpp
+@@ -23,6 +23,17 @@ namespace sd::weights {
+         }
+     }
+ 
++    // release() runs in a destructor, and a lost device has nothing left to wait for.
++    static void wait_event_for_cleanup(TransferEvent& event) {
++        try {
++            wait_event(event);
++        } catch (const std::exception& error) {
++            if (std::strstr(error.what(), "ErrorDeviceLost") == nullptr)
++                throw;
++            LOG_ERROR("weight transfer cleanup: %s", error.what());
++        }
++    }
++
+     static void submit_copy(ggml_backend_t queue, const WeightTransfer::Copy& copy) {
+         if (ggml_backend_buffer_is_host(copy.source->buffer)) {
+             ggml_backend_tensor_set_async(queue, copy.destination, copy.source->data, 0, ggml_nbytes(copy.source));
+@@ -160,7 +171,7 @@ namespace sd::weights {
+     void WeightTransfer::release() {
+         for (auto& [_, staging] : vulkan_staging_) {
+             for (auto& event : staging.events)
+-                wait_event(event);
++                wait_event_for_cleanup(event);
+             if (staging.buffer != nullptr)
+                 ggml_backend_buffer_free(staging.buffer);
+         }
+diff --git a/src/weights/prefetch_job.cpp b/src/weights/prefetch_job.cpp
+--- a/src/weights/prefetch_job.cpp
++++ b/src/weights/prefetch_job.cpp
+@@ -1,6 +1,7 @@
+ #include "weights/prefetch_job.h"
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <iterator>
+ 
+ #include "core/ggml_extend_backend.h"
+@@ -77,6 +78,17 @@ namespace sd::weights {
+         }
+     };
+ 
++    // For destructors: a lost device has nothing left to wait for.
++    static void wait_for_cleanup(PendingTransfer& transfer) {
++        try {
++            WeightTransfer::wait(transfer);
++        } catch (const std::exception& error) {
++            if (std::strstr(error.what(), "ErrorDeviceLost") == nullptr)
++                throw;
++            LOG_ERROR("weight upload cleanup: %s", error.what());
++        }
++    }
++
+     struct PrefetchJob::UploadGroup {
+         PrefetchSource source;
+         ggml_backend_t backend;
+@@ -86,7 +98,7 @@ namespace sd::weights {
+ 
+         UploadGroup(PrefetchSource source, ggml_backend_t backend, ggml_backend_t queue)
+             : source(source), backend(backend) { transfer.queue = queue; }
+-        ~UploadGroup() { WeightTransfer::wait(transfer); }
++        ~UploadGroup() { wait_for_cleanup(transfer); }
+     };
+ 
+     struct PrefetchJob::HostBatch {

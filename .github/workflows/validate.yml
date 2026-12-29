@@ -236,6 +236,8 @@ jobs:
         run: python3 -m unittest discover -s tests -p test_device_lost_runtime.py -v
         env:
           SD_DEVICE_LOST_TARGET: ${{ matrix.target }}
+          # Every submit and fence index takes most of an hour.
+          SD_DEVICE_LOST_STRIDE: "5"
           GGML_VK_VISIBLE_DEVICES: "0"
       - name: Generate from FP8 weights
         # Metal needs a Mac: GitHub's macOS runners list no Metal device.

@@ -154,6 +154,9 @@ sd_native_carry_patch(lora_variant_cache_bound.patch src/api/api.cpp src/api/gen
 sd_native_carry_patch(eval_callback_before_alloc.patch src/core/compute_workspace.cpp src/core/execution_engine.cpp)
 sd_native_carry_patch(flash_attention_split.patch src/core/compute_workspace.cpp src/core/compute_workspace.h
     src/core/ggml_extend.cpp src/core/ggml_runner.cpp)
+sd_native_carry_patch(weight_cleanup_device_lost.patch
+    src/weights/weight_transfer.cpp src/weights/prefetch_job.cpp)
+sd_native_carry_patch(ggml_ext_cleanup_device_lost.patch TARGET ggml-base ggml/src/ggml-ext.cpp)
 if(APPLE)
     # Preserve the original source and log line numbers in non-Apple binaries.
     sd_native_carry_patch(auto_fit_disk_fallback.patch src/dgl/run_plan.cpp)
@@ -228,6 +231,8 @@ function(sd_native_carry_shader_patch patch)
 endfunction()
 if(TARGET ggml-vulkan)
     sd_native_carry_shader_patch(ggml_vulkan_fp16_zero.patch tri.comp diag.comp)
+    sd_native_carry_patch(vulkan_cleanup_device_lost.patch TARGET ggml-vulkan
+        ggml/src/ggml-vulkan/ggml-vulkan.cpp)
 endif()
 
 # Wrapper exports are compiled into the upstream library target, so they share
@@ -297,7 +302,7 @@ endif()
 
 # Probes of the runtime's compiled internals, built by their tests.
 find_package(Threads)
-foreach(probe graph_eval_callback_test flash_attention_split_test)
+foreach(probe graph_eval_callback_test flash_attention_split_test weight_cleanup_test)
     add_executable(sd_${probe} EXCLUDE_FROM_ALL tests/native/${probe}.cpp $<TARGET_OBJECTS:stable-diffusion>)
     target_include_directories(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
     target_compile_definitions(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>")

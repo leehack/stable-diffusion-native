@@ -1,6 +1,8 @@
-// A test-only Vulkan layer that loses the device. While SD_TEST_DEVICE_LOST is
-// "submit", vkQueueSubmit returns VK_ERROR_DEVICE_LOST; while it is "fence",
-// the fence calls do. Either way the device stays lost.
+// A test-only Vulkan layer that loses the device. SD_TEST_DEVICE_LOST names the
+// call that fails first with VK_ERROR_DEVICE_LOST: "submit:N" the Nth
+// vkQueueSubmit since it was set, "fence:N" the Nth finished fence or semaphore
+// wait. From then on the device stays lost, and the layer sets
+// SD_TEST_DEVICE_LOST_HIT.
 
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
@@ -16,11 +18,17 @@ PFN_vkGetInstanceProcAddr next_instance_proc;
 PFN_vkGetDeviceProcAddr next_device_proc;
 VkDevice the_device;
 std::atomic<bool> lost{false};
+std::atomic<int> calls{0};
 
 bool loses(const char* call) {
-    const char* mode = std::getenv("SD_TEST_DEVICE_LOST");
-    if (mode && std::strcmp(mode, call) == 0) lost = true;
-    return lost;
+    if (lost) return true;
+    const char* mode    = std::getenv("SD_TEST_DEVICE_LOST");
+    const size_t length = std::strlen(call);
+    if (!mode || std::strncmp(mode, call, length) != 0 || mode[length] != ':') return false;
+    if (++calls < std::atoi(mode + length + 1)) return false;
+    lost = true;
+    setenv("SD_TEST_DEVICE_LOST_HIT", "1", 1);
+    return true;
 }
 
 template <class Function>
@@ -28,27 +36,35 @@ Function next(const char* name) {
     return reinterpret_cast<Function>(next_device_proc(the_device, name));
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits,
-                                            VkFence fence) {
-    if (loses("submit")) return VK_ERROR_DEVICE_LOST;
-    return next<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence);
-}
-
-// Work already submitted finishes first, so that freeing it stays valid.
-VkResult lose_fence() {
+// Work already submitted finishes first, as a lost device no longer runs it:
+// the application may free what it uses.
+VkResult lose() {
     next<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(the_device);
     return VK_ERROR_DEVICE_LOST;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL queue_submit(VkQueue queue, uint32_t count, const VkSubmitInfo* submits,
+                                            VkFence fence) {
+    if (loses("submit")) return lose();
+    return next<PFN_vkQueueSubmit>("vkQueueSubmit")(queue, count, submits, fence);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL get_fence_status(VkDevice device, VkFence fence) {
-    if (loses("fence")) return lose_fence();
-    return next<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device, fence);
+    const VkResult result = next<PFN_vkGetFenceStatus>("vkGetFenceStatus")(device, fence);
+    // ggml polls, so only a poll that finds the fence signalled counts.
+    return result != VK_NOT_READY && loses("fence") ? lose() : result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL wait_for_fences(VkDevice device, uint32_t count, const VkFence* fences,
                                                VkBool32 all, uint64_t timeout) {
-    if (loses("fence")) return lose_fence();
+    if (loses("fence")) return lose();
     return next<PFN_vkWaitForFences>("vkWaitForFences")(device, count, fences, all, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL wait_semaphores(VkDevice device, const VkSemaphoreWaitInfo* info,
+                                               uint64_t timeout) {
+    if (loses("fence")) return lose();
+    return next<PFN_vkWaitSemaphores>("vkWaitSemaphores")(device, info, timeout);
 }
 
 template <class Info>
@@ -90,6 +106,8 @@ PFN_vkVoidFunction intercepted(const char* name) {
     INTERCEPT("vkQueueSubmit", queue_submit);
     INTERCEPT("vkGetFenceStatus", get_fence_status);
     INTERCEPT("vkWaitForFences", wait_for_fences);
+    INTERCEPT("vkWaitSemaphores", wait_semaphores);
+    INTERCEPT("vkWaitSemaphoresKHR", wait_semaphores);
     return nullptr;
 }
 
