@@ -591,28 +591,30 @@ least the threshold. Each heavy node then runs in a command buffer of its own.
 
 Vulkan can batch enough attention work into one submission to trip the Windows
 GPU watchdog ([#112](https://github.com/leehack/stable-diffusion-native/issues/112),
-[llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). The runtime
-splits query rows into pieces targeting at most 128 GFLOP each, with at least
-one row per piece. A regular attention piece also targets at most 2^29 score
-elements. Both paths handle per-key broadcast masks like Chroma's DiT mask
-and masks with one row per query. Tiled flash attention is counted as built.
+[llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). Flash
+attention splits query rows into pieces targeting 128 GFLOP or less, with at
+least one row per piece. Unmasked regular attention uses upstream's query
+pieces. On Vulkan, masked regular attention uses the same 2^29-element score
+cap. Both splitting paths support per-key broadcast masks like Chroma's DiT
+mask and masks with one row per query. Tiled flash attention is counted as built.
 
-The runtime installs a graph callback when flash attention totals at least 120 GFLOP,
-one regular attention piece reaches 120 billion work units, or regular
-attention in the graph totals 1 trillion work units. A regular piece's work is
-the larger of its FLOP count and 256 times its number of score elements. It
-charges work at the score matmul, softmax and value matmul so reordered
-matmuls count in the submission that runs them. The callback ends a submission
-when combined work since the last cut reaches 120 billion.
+The runtime installs a graph callback when flash attention totals at least
+120 GFLOP, one regular attention piece reaches 120 billion work units, or
+regular attention in the graph totals 1 trillion work units. A regular piece's
+work is the larger of its FLOP count and 256 times its number of score elements.
+The callback charges work as each score matmul, softmax and value matmul is
+submitted. It ends the submission when the combined work reaches 120 billion.
 
-Graphs with a callback give up ggml's extension kernel fusion. The compute
-memory estimate accounts for the resulting allocation and the smaller
-attention pieces. Graphs below the activation thresholds keep their fusion.
-For example, SDXL denoising at 512 and 1024 with flash attention off keeps its
-original graph. Vulkan AutoencoderKL attention at 1024 and larger can use
-smaller pieces and produce different rounding. These bounds apply only to
-Vulkan. A separately registered callback takes precedence over the built-in
-cuts.
+Graphs below those thresholds keep their extension kernel fusion. This includes
+SDXL denoising at 1024 with unbatched CFG and flash attention off, and FLUX.2
+klein 4B denoising at 512 with flash attention off. The klein 9B graph at 512
+totals about 1,237 billion units and crosses the regular attention threshold.
+
+For square untiled SD VAE decodes, the callback activates around 704×704 on
+Vulkan. The VAE keeps its upstream attention nodes. One large VAE matmul took
+about half a second on the measured T4 and can still exceed the watchdog delay
+on a slower integrated GPU. The callback cuts between nodes at their existing
+boundaries. A separately registered callback takes precedence over these cuts.
 
 `tests/test_graph_split_runtime.py` generates with the tiny test model at
 several thresholds on the CPU and on each GPU. Whether the split clears the

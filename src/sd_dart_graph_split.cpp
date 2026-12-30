@@ -33,6 +33,7 @@ constexpr uint64_t kDefaultThreshold = 0;
 constexpr uint64_t kPieceFlops            = 128'000'000'000;
 constexpr uint64_t kCutFlops              = 120'000'000'000;
 constexpr uint64_t kRegularActivateFlops  = 1'000'000'000'000;
+constexpr uint64_t kMaskedScoreLimit     = 1ull << 29;
 // Score traffic dominates a full chunk on a T4 (stable-diffusion-native#112).
 constexpr uint64_t kRegularScoreWeight = 256;
 
@@ -51,6 +52,7 @@ struct Split {
     std::atomic<uint64_t> piece{kPieceFlops};
     std::atomic<uint64_t> cut{kCutFlops};
     std::atomic<uint64_t> regular_activate{kRegularActivateFlops};
+    std::atomic<uint64_t> masked_score_limit{kMaskedScoreLimit};
     std::atomic<bool> any_backend{false};
 };
 static_assert(std::is_trivially_destructible<Split>::value, "Split must outlive exit()");
@@ -164,8 +166,15 @@ uint64_t sd_dart_attention_piece_flops(bool vulkan) {
     return vulkan || split.any_backend.load() ? split.piece.load() : 0;
 }
 
+uint64_t sd_dart_masked_attention_score_limit(bool vulkan) {
+    return vulkan || split.any_backend.load() ? split.masked_score_limit.load() : 0;
+}
+
 void sd_dart_mark_regular_attention(ggml_tensor* scores, ggml_tensor* probabilities,
-                                    ggml_tensor* values) {
+                                    ggml_tensor* values, bool vulkan) {
+    if ((!vulkan && !split.any_backend.load()) || split.cut.load() == 0) {
+        return;
+    }
     ggml_set_name(scores, kRegularScores);
     ggml_set_name(probabilities, kRegularSoftmax);
     ggml_set_name(values, kRegularValues);
@@ -205,11 +214,16 @@ void sd_dart_graph_eval_select(const ggml_cgraph* graph, bool vulkan, uint64_t* 
 }
 
 void sd_dart_flash_attention_set_bounds(uint64_t piece_flops, uint64_t cut_flops, bool any_backend,
-                                        uint64_t regular_activate) {
+                                        uint64_t regular_activate, uint64_t masked_score_limit) {
     split.piece.store(piece_flops);
     split.cut.store(cut_flops);
     split.regular_activate.store(regular_activate ? regular_activate : kRegularActivateFlops);
+    split.masked_score_limit.store(masked_score_limit ? masked_score_limit : kMaskedScoreLimit);
     split.any_backend.store(any_backend);
+}
+
+void sd_dart_attention_test_use_defaults(bool any_backend) {
+    sd_dart_flash_attention_set_bounds(kPieceFlops, kCutFlops, any_backend);
 }
 
 void sd_dart_graph_split_set_threshold(uint64_t elements) {

@@ -87,7 +87,7 @@ index 7548b70..0add355 100644
          struct CachedMeasurement {
              std::vector<uint8_t> key;
 diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
-index 93063fb..4354a9d 100644
+index 93063fb..d7c7e9f 100644
 --- a/src/core/ggml_extend.cpp
 +++ b/src/core/ggml_extend.cpp
 @@ -8,6 +8,8 @@
@@ -99,11 +99,12 @@ index 93063fb..4354a9d 100644
  
  ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
      auto ctx = runner_ctx->ggml_ctx;
-@@ -786,6 +788,15 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+@@ -786,6 +788,16 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
 
      ggml_tensor* kqv = nullptr;
 
-+    const uint64_t bound = sd_dart_attention_piece_flops(sd_backend_is(backend, "Vulkan"));
++    const bool vulkan = sd_backend_is(backend, "Vulkan");
++    const uint64_t bound = sd_dart_attention_piece_flops(vulkan);
 +    auto query_piece = [bound](int64_t rows, uint64_t row_flops) {
 +        const uint64_t fit = bound == 0 ? rows : bound / row_flops;
 +        if (fit >= static_cast<uint64_t>(rows)) {
@@ -115,7 +116,7 @@ index 93063fb..4354a9d 100644
      auto build_kqv = [&](ggml_tensor* q_in, ggml_tensor* k_in, ggml_tensor* v_in, ggml_tensor* mask_in) -> ggml_tensor* {
          const bool pad_head = d_head > 0 && d_head < 64 && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
                                q_in->type == GGML_TYPE_F32 && k_in->type == GGML_TYPE_F32 &&
-@@ -812,27 +823,63 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+@@ -812,27 +824,63 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
          v_in = v_f16;
          v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
 
@@ -193,15 +194,14 @@ index 93063fb..4354a9d 100644
          if (kv_scale != 1.0f) {
              out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
          }
-@@ -882,18 +929,31 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+@@ -882,18 +930,28 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
          if (mask == nullptr) {
              chunk = std::max<int64_t>(1, (1ll << 29) / (L_k * q->ne[2]));
          }
-+        if (bound != 0 && (mask == nullptr || mask->ne[1] == 1 || mask->ne[1] == L_q)) {
-+            const int64_t batch = q->ne[2] * q->ne[3];
-+            const int64_t score_rows = std::max<int64_t>(1, (1ll << 29) / (L_k * batch));
-+            const uint64_t row_flops = 4 * static_cast<uint64_t>(batch) * d_head * L_k;
-+            chunk = query_piece(std::min({chunk, score_rows, L_q}), row_flops);
++        const uint64_t masked_score_limit = sd_dart_masked_attention_score_limit(vulkan);
++        if (masked_score_limit != 0 && mask != nullptr && (mask->ne[1] == 1 || mask->ne[1] == L_q)) {
++            const uint64_t scores_per_row = static_cast<uint64_t>(L_k) * q->ne[2] * q->ne[3];
++            chunk = static_cast<int64_t>(std::min<uint64_t>(L_q, std::max<uint64_t>(1, masked_score_limit / scores_per_row)));
 +        }
          std::vector<ggml_tensor*> outs;
          for (int64_t i = 0; i < L_q; i += chunk) {
@@ -226,15 +226,13 @@ index 93063fb..4354a9d 100644
 -            outs.push_back(ggml_mul_mat(ctx, v, kq));  // [N * n_head, chunk, d_head]
 +            auto probabilities = ggml_soft_max_inplace(ctx, kq);
 +            auto out = ggml_mul_mat(ctx, v, probabilities);  // [N * n_head, chunk, d_head]
-+            if (bound != 0) {
-+                sd_dart_mark_regular_attention(scores, probabilities, out);
-+            }
++            sd_dart_mark_regular_attention(scores, probabilities, out, vulkan);
 +            outs.push_back(out);
          }
          kqv = ggml_ext_vec_concat(runner_ctx, outs, 1);
 
 diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
-index 6fbdb28..e247ee6 100644
+index 6fbdb28..3f8c5d8 100644
 --- a/src/core/ggml_runner.cpp
 +++ b/src/core/ggml_runner.cpp
 @@ -6,6 +6,8 @@
@@ -246,12 +244,13 @@ index 6fbdb28..e247ee6 100644
  
  using namespace sd;
  
-@@ -113,6 +115,10 @@ void GGMLRunner::prepare_build_in_tensor_after(ggml_cgraph* gf) {
+@@ -113,6 +115,11 @@ void GGMLRunner::prepare_build_in_tensor_after(ggml_cgraph* gf) {
  }
  
  ggml_cgraph* GGMLRunner::new_graph_custom(size_t graph_size) {
-+    // Split attention adds nodes beyond what a model reserves for itself.
-+    if (sd_dart_attention_piece_flops(sd_backend_is(runtime_backend, "Vulkan")) != 0) {
++    // Split flash attention adds nodes beyond what a model reserves for itself.
++    if (attn_type != SDAttentionType::DEFAULT &&
++        sd_dart_attention_piece_flops(sd_backend_is(runtime_backend, "Vulkan")) != 0) {
 +        graph_size = std::max<size_t>(graph_size, MAX_GRAPH_SIZE);
 +    }
      if (weight_adapter) {
