@@ -9,6 +9,7 @@
 #include "stable-diffusion.h"
 
 struct ggml_cgraph;
+struct ggml_tensor;
 
 
 bool sd_dart_intrinsic_tiny_required(const void* engine);
@@ -85,17 +86,17 @@ bool sd_dart_backend_is_explicit_cpu(const char* backend, const char* params_bac
 // The same for options not yet loaded from. False when they do not resolve.
 bool sd_dart_options_are_cpu_only(const sd_opt_t* options, bool upscaler);
 
-// Vulkan runs one submission long enough for Windows to reset the driver
-// (llamadart#3457), so unmasked flash attention is bounded there.
-
-// The flash attention work one node may hold, or 0 to leave nodes whole.
-uint64_t sd_dart_flash_attention_piece_flops(bool vulkan);
+// The Vulkan flash attention work one query piece may hold, or 0 to leave it whole.
+uint64_t sd_dart_attention_piece_flops(bool vulkan);
+void sd_dart_mark_regular_attention(ggml_tensor* scores, ggml_tensor* probabilities,
+                                    ggml_tensor* values, bool vulkan);
 // Chooses the evaluation callback for one graph. `callback` and `data` hold
 // the registered one on entry; `pending` must outlive the graph's compute.
 void sd_dart_graph_eval_select(const ggml_cgraph* graph, bool vulkan, uint64_t* pending,
                                sd_graph_eval_callback_t* callback, void** data);
 // For tests: the bounds in flops, and whether they apply to any backend.
 void sd_dart_flash_attention_set_bounds(uint64_t piece_flops, uint64_t cut_flops, bool any_backend);
+void sd_dart_attention_test_use_defaults(bool any_backend);
 
 // What the wrapper's sources share with each other. Not shipped and not
 // exported.

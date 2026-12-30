@@ -1,5 +1,5 @@
 diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
-index 6435092..0c12129 100644
+index 6435092..ec97b7f 100644
 --- a/src/core/compute_workspace.cpp
 +++ b/src/core/compute_workspace.cpp
 @@ -10,6 +10,7 @@
@@ -42,7 +42,7 @@ index 6435092..0c12129 100644
              return AllocStatus::AllocFailed;
          ggml_backend_sched_reset(scheduler_);
 -        set_eval_callback(scheduler_);
-+        const auto callback = eval_callback(graph, backend_, extra_backends_, &flash_work_);
++        const auto callback = eval_callback(graph, backend_, extra_backends_, &attention_work_);
 +        ggml_backend_sched_set_eval_callback(scheduler_, callback.first, callback.second);
          assign_nodes(scheduler_, graph);
          // Scheduler allocation rewrites sources. Split the execution graph only once.
@@ -51,7 +51,7 @@ index 6435092..0c12129 100644
                  visit(source);
              }
          }
-+        const auto callback = eval_callback(graph, backend_, extra_backends_, &flash_work_);
++        const auto callback = eval_callback(graph, backend_, extra_backends_, &attention_work_);
          std::vector<uint8_t> key;
          if (cache_measurement) {
              key.reserve(tensors.size() * sizeof(ggml_tensor));
@@ -74,20 +74,20 @@ index 6435092..0c12129 100644
          std::vector<size_t> sizes(extra_backends_.size() + 2);
          try {
 diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
-index 7548b70..576c208 100644
+index 7548b70..0add355 100644
 --- a/src/core/compute_workspace.h
 +++ b/src/core/compute_workspace.h
 @@ -24,6 +24,8 @@ namespace sd {
          ggml_backend_sched_t scheduler_ = nullptr;
          size_t scheduler_capacity_      = 0;
          bool active_                    = false;
-+        // Flash attention work since the last cut of the graph being computed.
-+        uint64_t flash_work_            = 0;
++        // Attention work since the last cut of the graph being computed.
++        uint64_t attention_work_            = 0;
          std::vector<size_t> peak_scheduler_bytes_;
          struct CachedMeasurement {
              std::vector<uint8_t> key;
 diff --git a/src/core/ggml_extend.cpp b/src/core/ggml_extend.cpp
-index 93063fb..81b1d5e 100644
+index 93063fb..b27853f 100644
 --- a/src/core/ggml_extend.cpp
 +++ b/src/core/ggml_extend.cpp
 @@ -8,6 +8,8 @@
@@ -99,14 +99,66 @@ index 93063fb..81b1d5e 100644
  
  ggml_tensor* ggml_ext_cont(GGMLRunnerContext* runner_ctx, ggml_tensor* x) {
      auto ctx = runner_ctx->ggml_ctx;
-@@ -828,11 +830,49 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
-             mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
+@@ -786,6 +788,16 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+
+     ggml_tensor* kqv = nullptr;
+
++    const bool vulkan = sd_backend_is(backend, "Vulkan");
++    const uint64_t bound = sd_dart_attention_piece_flops(vulkan);
++    auto query_piece = [bound](int64_t rows, uint64_t row_flops) {
++        const uint64_t fit = bound == 0 ? rows : bound / row_flops;
++        if (fit >= static_cast<uint64_t>(rows)) {
++            return rows;
++        }
++        return static_cast<int64_t>(fit >= 64 ? fit / 64 * 64 : std::max<uint64_t>(1, fit));
++    };
++
+     auto build_kqv = [&](ggml_tensor* q_in, ggml_tensor* k_in, ggml_tensor* v_in, ggml_tensor* mask_in) -> ggml_tensor* {
+         const bool pad_head = d_head > 0 && d_head < 64 && q_in->ne[0] == d_head && k_in->ne[0] == d_head &&
+                               q_in->type == GGML_TYPE_F32 && k_in->type == GGML_TYPE_F32 &&
+@@ -812,27 +824,63 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+         v_in = v_f16;
+         v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
+
++        // Each flash node runs in one submission. Its contiguous F16 mask
++        // must cover the same query rows, even when the input broadcasts them.
++        const int64_t rows = q_in->ne[1];
++        const uint64_t row_flops = 2 * static_cast<uint64_t>(q_in->ne[2]) *
++                                   static_cast<uint64_t>(k_in->ne[0] + v_in->ne[0]) *
++                                   static_cast<uint64_t>(k_in->ne[1]) * static_cast<uint64_t>(q_in->ne[3]);
++        const bool broadcast_mask = mask_in != nullptr && mask_in->ne[1] == 1;
++        const int64_t piece = mask_in == nullptr || broadcast_mask || mask_in->ne[1] == rows
++                                  ? query_piece(rows, row_flops)
++                                  : rows;
+         if (mask_in != nullptr) {
+-            // ggml_flash_attn_ext expects the mask as a contiguous F16 tensor shaped
+-            // [n_kv, n_q, (heads), (batch)] (ne0 = key length, ne1 = query length) and,
+-            // unlike the manual-attention path, does not broadcast the query dimension.
+-            // Some callers (e.g. Chroma/T5) pass a per-key padding mask broadcast over
+-            // queries ([n_kv, 1, ...]); materialize the query dimension to L_q so the
+-            // kernel indexes it correctly. (A bare ggml_transpose here produced a
+-            // [1, n_kv, ...] mask that the kernel silently misreads, yielding NaN/blank
+-            // output for masked flash attention.)
+-            if (mask_in->ne[1] != L_q) {
++            if (broadcast_mask && piece < rows) {
++                mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
++            }
++            const int64_t mask_rows = piece < rows && broadcast_mask ? piece : rows;
++            if (mask_in->ne[1] != mask_rows) {
+                 mask_in = ggml_repeat(ctx, mask_in,
+-                                      ggml_new_tensor_4d(ctx, mask_in->type, mask_in->ne[0], L_q, mask_in->ne[2], mask_in->ne[3]));
++                                      ggml_new_tensor_4d(ctx, mask_in->type, mask_in->ne[0], mask_rows, mask_in->ne[2], mask_in->ne[3]));
++            }
++            if (piece == rows || !broadcast_mask) {
++                mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
+             }
+-            mask_in = ggml_cast(ctx, mask_in, GGML_TYPE_F16);
          }
  
 -        auto out = ggml_flash_attn_ext(ctx, q_in, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
 -        if (!ggml_backend_supports_op(backend, out)) {
-+        auto attend = [&](ggml_tensor* q_part) -> ggml_tensor* {
-+            auto part = ggml_flash_attn_ext(ctx, q_part, k_in, v_in, mask_in, scale / kv_scale, 0, 0);
++        auto attend = [&](ggml_tensor* q_part, ggml_tensor* mask_part) -> ggml_tensor* {
++            auto part = ggml_flash_attn_ext(ctx, q_part, k_in, v_in, mask_part, scale / kv_scale, 0, 0);
 +            if (!ggml_backend_supports_op(backend, part)) {
 +                return nullptr;
 +            }
@@ -114,29 +166,19 @@ index 93063fb..81b1d5e 100644
 +            return part;
 +        };
 +
-+        // A node runs in one submission, so unmasked queries are attended in
-+        // pieces that each hold at most the backend's bound of work.
-+        const int64_t rows = q_in->ne[1];
-+        int64_t piece      = rows;
-+        const uint64_t bound =
-+            mask_in == nullptr ? sd_dart_flash_attention_piece_flops(sd_backend_is(backend, "Vulkan")) : 0;
-+        if (bound != 0) {
-+            const uint64_t row_flops = 2 * static_cast<uint64_t>(q_in->ne[2]) *
-+                                       static_cast<uint64_t>(k_in->ne[0] + v_in->ne[0]) *
-+                                       static_cast<uint64_t>(k_in->ne[1]) * static_cast<uint64_t>(q_in->ne[3]);
-+            const int64_t fit = static_cast<int64_t>(bound / row_flops);
-+            if (fit < rows) {
-+                piece = fit >= 64 ? fit / 64 * 64 : std::max<int64_t>(1, fit);
-+            }
-+        }
-+
 +        ggml_tensor* out = nullptr;
 +        if (piece == rows) {
-+            out = attend(q_in);
++            out = attend(q_in, mask_in);
 +        } else {
 +            std::vector<ggml_tensor*> parts;
 +            for (int64_t i = 0; i < rows; i += piece) {
-+                auto part = attend(ggml_ext_slice(runner_ctx, q_in, 1, i, std::min(i + piece, rows), true));
++                const int64_t end = std::min(i + piece, rows);
++                auto mask_part = mask_in;
++                if (mask_in != nullptr && (!broadcast_mask || end - i < piece)) {
++                    const int64_t start = broadcast_mask ? 0 : i;
++                    mask_part = ggml_ext_slice(runner_ctx, mask_in, 1, start, start + end - i, true);
++                }
++                auto part = attend(ggml_ext_slice(runner_ctx, q_in, 1, i, end, true), mask_part);
 +                if (part == nullptr) {
 +                    return nullptr;
 +                }
@@ -152,8 +194,34 @@ index 93063fb..81b1d5e 100644
          if (kv_scale != 1.0f) {
              out = ggml_ext_scale(runner_ctx, out, 1.0f / kv_scale);
          }
+@@ -884,16 +932,18 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
+         }
+         std::vector<ggml_tensor*> outs;
+         for (int64_t i = 0; i < L_q; i += chunk) {
+-            auto q_i = chunk < L_q ? ggml_ext_slice(runner_ctx, q, 1, i, std::min(i + chunk, L_q)) : q;
+-            auto kq  = ggml_mul_mat(ctx, k, q_i);  // [N * n_head, chunk, L_k]
+-            ggml_prec_set_acc(kq, GGML_PREC_F32);
+-            kq = ggml_scale_inplace(ctx, kq, scale);
++            const int64_t end = std::min(i + chunk, L_q);
++            auto q_i = chunk < L_q ? ggml_ext_slice(runner_ctx, q, 1, i, end) : q;
++            auto scores = ggml_mul_mat(ctx, k, q_i);  // [N * n_head, chunk, L_k]
++            ggml_prec_set_acc(scores, GGML_PREC_F32);
++            auto kq = ggml_scale_inplace(ctx, scores, scale);
+             if (mask) {
+                 kq = ggml_add_inplace(ctx, kq, mask);
+             }
+-            kq = ggml_soft_max_inplace(ctx, kq);
+-
+-            outs.push_back(ggml_mul_mat(ctx, v, kq));  // [N * n_head, chunk, d_head]
++            auto probabilities = ggml_soft_max_inplace(ctx, kq);
++            auto out = ggml_mul_mat(ctx, v, probabilities);  // [N * n_head, chunk, d_head]
++            sd_dart_mark_regular_attention(scores, probabilities, out, vulkan);
++            outs.push_back(out);
+         }
+         kqv = ggml_ext_vec_concat(runner_ctx, outs, 1);
+
 diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
-index 6fbdb28..3c2ebdd 100644
+index 6fbdb28..3f8c5d8 100644
 --- a/src/core/ggml_runner.cpp
 +++ b/src/core/ggml_runner.cpp
 @@ -6,6 +6,8 @@
@@ -171,7 +239,7 @@ index 6fbdb28..3c2ebdd 100644
  ggml_cgraph* GGMLRunner::new_graph_custom(size_t graph_size) {
 +    // Split flash attention adds nodes beyond what a model reserves for itself.
 +    if (attn_type != SDAttentionType::DEFAULT &&
-+        sd_dart_flash_attention_piece_flops(sd_backend_is(runtime_backend, "Vulkan")) != 0) {
++        sd_dart_attention_piece_flops(sd_backend_is(runtime_backend, "Vulkan")) != 0) {
 +        graph_size = std::max<size_t>(graph_size, MAX_GRAPH_SIZE);
 +    }
      if (weight_adapter) {
