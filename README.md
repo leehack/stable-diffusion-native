@@ -593,10 +593,12 @@ Vulkan can batch enough attention work into one submission to trip the Windows
 GPU watchdog ([#112](https://github.com/leehack/stable-diffusion-native/issues/112),
 [llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). Flash
 attention splits query rows into pieces targeting 128 GFLOP or less, with at
-least one row per piece. Unmasked regular attention uses upstream's query
-pieces. On Vulkan, masked regular attention uses the same 2^29-element score
-cap. Both splitting paths support per-key broadcast masks like Chroma's DiT
-mask and masks with one row per query. Tiled flash attention is counted as built.
+least one row per piece. Flash splitting supports per-key broadcast masks like
+Chroma's DiT mask and masks with one row per query. Tiled flash attention is
+counted as built. Regular attention keeps upstream's query pieces and mask
+handling. With flash attention off, a masked score matrix can exceed the
+device's buffer limit and run on the CPU. Flash attention avoids materializing
+that score matrix.
 
 The runtime installs a graph callback when flash attention totals at least
 120 GFLOP, one regular attention piece reaches 120 billion work units, or
@@ -609,6 +611,11 @@ Graphs below those thresholds keep their extension kernel fusion. This includes
 SDXL denoising at 1024 with unbatched CFG and flash attention off, and FLUX.2
 klein 4B denoising at 512 with flash attention off. The klein 9B graph at 512
 totals about 1,237 billion units and crosses the regular attention threshold.
+
+When cuts disable extension fusion, compute buffers can grow. With 512 text
+tokens, no-weight masked Chroma plans on CPU grew by 54 MiB at 1024 and 114 MiB
+at 1536. Lavapipe kept those attention stages on the CPU and planned the same
+Vulkan compute allocation at both sizes.
 
 For square untiled SD VAE decodes, the callback activates around 704×704 on
 Vulkan. The VAE keeps its upstream attention nodes. One large VAE matmul took

@@ -6,6 +6,7 @@ graph under the bound keeps its nodes, no callback and its fusion.
 
     SD_GRAPH_SPLIT_TARGET=<target>   a built target; macOS defaults to the host's
     SD_REQUIRE_RUNTIME=1             require a built runtime
+    SD_GRAPH_SPLIT_EXPECT_VULKAN=1   require an available Vulkan device
     SD_REQUIRE_METAL_GENERATION=1    require the Metal attention probes
 """
 
@@ -29,9 +30,10 @@ class FlashAttentionSplitTest(unittest.TestCase):
         listing = subprocess.run([str(cls.probe), "devices"], check=True, capture_output=True,
                                  text=True, timeout=120).stdout
         cls.devices = listing.split()
-        if os.environ.get("SD_GRAPH_SPLIT_TARGET", "").endswith("-vulkan"):
-            if not any(device.startswith("Vulkan") for device in cls.devices):
-                raise AssertionError("Vulkan build did not enumerate a Vulkan device")
+        if os.environ.get("SD_GRAPH_SPLIT_EXPECT_VULKAN") == "1" and not any(
+            device.startswith("Vulkan") for device in cls.devices
+        ):
+            raise AssertionError("Expected a Vulkan device in the attention probes")
 
     def check_attention(self, mode: str) -> None:
         for device in self.devices:

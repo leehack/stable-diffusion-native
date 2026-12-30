@@ -4,6 +4,7 @@
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_runner.h"
+#include "model/diffusion/flux.hpp"
 #include "model/diffusion/unet.hpp"
 #include "model/vae/auto_encoder_kl.hpp"
 #include "sd_dart_internal.h"
@@ -11,6 +12,7 @@
 
 #include "ggml-alloc.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -94,10 +96,15 @@ struct Runner : GGMLRunner {
             auto mul        = ggml_mul(compute_ctx, norm, input(weight, dim, 1, 1, 1));
             auto rope       = ggml_ext_rope_apply(&runner_ctx, mul, input(pe, 2, 2, dim / 2, queries), false);
             auto q          = ggml_reshape_3d(compute_ctx, rope, dim, queries, 1);
-            auto out        = ggml_ext_attention_ext(&runner_ctx, q, input(k, dim, keys, 1, 1), input(v, dim, keys, 1, 1),
-                                                      heads, mask_rows ? input(mask, keys, mask_rows, 1, 1) : nullptr,
-                                                      false, runner_ctx.attn_type);
-            ggml_build_forward_expand(gf, out);
+            auto key = input(k, dim, keys, 1, 1);
+            auto value = input(v, dim, keys, 1, 1);
+            auto mask_tensor = mask_rows ? input(mask, keys, mask_rows, 1, 1) : nullptr;
+            const int blocks = interleave ? 4 : 1;
+            for (int i = 0; i < blocks; ++i) {
+                auto out = ggml_ext_attention_ext(&runner_ctx, q, key, value, heads, mask_tensor, false,
+                                                  runner_ctx.attn_type);
+                ggml_build_forward_expand(gf, out);
+            }
             built.nodes = ggml_graph_n_nodes(gf);
             built.pieces.clear();
             built.work.clear();
@@ -133,7 +140,7 @@ struct Runner : GGMLRunner {
 
                 sd_dart_graph_eval_select(gf, false, &pending, &callback, &data);
                 require(callback && data, "interleaved regular graph has no callback");
-                require(scores.size() == 5, "interleaved regular pieces");
+                require(scores.size() == 4, "interleaved regular attention blocks");
                 require(!callback(projection, true, data) && pending == 0, "projection counted as attention");
                 // The Vulkan optimizer can advance independent score matmuls.
                 // Four full scores must reach the bound before any softmax.
@@ -319,7 +326,6 @@ int check_regular(ggml_backend_t backend) {
 
     constexpr int64_t heads = 4;
     constexpr uint64_t score_row = kKeys * heads * 256;
-    constexpr uint64_t small_score_cap = 64 * kKeys * heads;
     Runner runner(backend);
     const bool vulkan = sd_backend_is(backend, "Vulkan");
     const bool cpu = sd_backend_is(backend, "CPU");
@@ -330,30 +336,18 @@ int check_regular(ggml_backend_t backend) {
         const Built whole = runner.run(200, mask_rows, false, kDim, heads);
         require(!whole.used_flash && whole.pieces == std::vector<int64_t>{200}, name + ": reference shape");
 
-        const uint64_t cut = (mask_rows ? 64 : 200) * score_row;
-        sd_dart_flash_attention_set_bounds(1, cut, true, 0, small_score_cap);
-        const Built split = runner.run(200, mask_rows, false, kDim, heads);
-        const auto pieces = mask_rows ? std::vector<int64_t>{64, 64, 64, 8} : std::vector<int64_t>{200};
-        require(split.pieces == pieces, name + ": pieces" + list(split.pieces));
-        require(split.cuts > 0 && !split.fused, name + ": score work did not cut");
-        if (cpu) {
-            require(split.cuts == (mask_rows ? 3 : 1), name + ": unexpected cuts");
-        }
-        require(close(whole.output, split.output, tolerance), name + ": split output differs");
+        sd_dart_flash_attention_set_bounds(1, 200 * score_row, true);
+        const Built bounded = runner.run(200, mask_rows, false, kDim, heads);
+        require(bounded.nodes == whole.nodes && bounded.pieces == whole.pieces, name + ": graph changed");
+        require(bounded.cuts == 1 && !bounded.fused, name + ": score work did not cut");
+        require(close(whole.output, bounded.output, tolerance), name + ": output differs");
 
-        const uint64_t small_graph_cut = (mask_rows ? 100 : 201) * score_row;
-        sd_dart_flash_attention_set_bounds(1, small_graph_cut, true, 0, small_score_cap);
+        sd_dart_flash_attention_set_bounds(1, 201 * score_row, true);
         const Built small = runner.run(200, mask_rows, false, kDim, heads);
         require(small.cuts == 0 && small.fused == whole.fused, name + ": small regular graph lost fusion");
 
-        if (mask_rows != 0) {
-            sd_dart_flash_attention_set_bounds(1, small_graph_cut, true, 200 * score_row, small_score_cap);
-            const Built total = runner.run(200, mask_rows, false, kDim, heads);
-            require(total.cuts > 0 && !total.fused, name + ": regular graph total did not activate cutting");
-        }
-
         if (!vulkan) {
-            sd_dart_flash_attention_set_bounds(1, 1, false, 0, small_score_cap);
+            sd_dart_flash_attention_set_bounds(1, 1, false);
             const Built untouched = runner.run(200, mask_rows, false, kDim, heads);
             require(untouched.pieces == whole.pieces && untouched.nodes == whole.nodes && untouched.cuts == 0 &&
                         untouched.fused == whole.fused && untouched.output == whole.output,
@@ -372,8 +366,8 @@ int check_regular(ggml_backend_t backend) {
     require(close(vae_whole.output, vae_cut_only.output, tolerance), "VAE output differs");
 
     if (cpu) {
-        sd_dart_flash_attention_set_bounds(1, 64 * score_row, true, 0, small_score_cap);
-        runner.run(264, 1, false, kDim, heads, kKeys, true);
+        sd_dart_flash_attention_set_bounds(1, 64 * score_row, true);
+        runner.run(64, 1, false, kDim, heads, kKeys, true);
     }
     sd_dart_flash_attention_set_bounds(0, 0, false);
     std::printf("OK %s\n", runner.run(200, 0, false).fused ? "fused" : "unfused");
@@ -426,8 +420,9 @@ int check_defaults(ggml_backend_t backend) {
     };
 
     check(32768, 32768, 128, 2, 0, SDAttentionType::FLASH, 1, {7616, 7616, 7616, 7616, 2304}, 4);
-    check(4097, 32768, 128, 4, 1, SDAttentionType::DEFAULT, 1, {4096, 1}, 1);
-    check(4097, 32768, 128, 4, 4097, SDAttentionType::DEFAULT, 1, {4096, 1}, 1);
+    check(4097, 32768, 128, 4, 0, SDAttentionType::DEFAULT, 1, {4096, 1}, 1);
+    check(4097, 32768, 128, 4, 1, SDAttentionType::DEFAULT, 1, {4097}, 1);
+    check(4097, 32768, 128, 4, 4097, SDAttentionType::DEFAULT, 1, {4097}, 1);
     check(7569, 7569, 512, 1, 0, SDAttentionType::DEFAULT, 1, {7569}, 0);
     check(7744, 7744, 512, 1, 0, SDAttentionType::DEFAULT, 1, {7744}, 1);
     check(4096, 4096, 640, 10, 0, SDAttentionType::DEFAULT, 23, {4096}, 0);
@@ -436,12 +431,18 @@ int check_defaults(ggml_backend_t backend) {
     return 0;
 }
 
+struct ComputePlan {
+    int nodes;
+    std::vector<size_t> buffer_bytes;
+    std::vector<std::string> attention_backends;
+};
+
 template <typename Model>
 struct PlanningModel : Model {
     using Model::Model;
 
     template <typename Build>
-    std::pair<int, std::vector<size_t>> measure(ggml_backend_t backend, bool expect_callback, const Build& build) {
+    ComputePlan measure(ggml_backend_t backend, bool expect_callback, const Build& build) {
         this->reset_compute_ctx();
         auto* graph = this->get_compute_graph(build);
         uint64_t work = 0;
@@ -458,13 +459,31 @@ struct PlanningModel : Model {
             return weights.count(tensor) != 0 ? backend : nullptr;
         };
         sd::ComputeWorkspace workspace(backend);
-        const auto measurement = workspace.measure(graph, external, [](ggml_backend_sched_t, ggml_cgraph*) {},
-                                                   false, false, {});
-        std::vector<size_t> bytes;
+        ggml_backend_sched_t measured_scheduler = nullptr;
+        std::vector<ggml_tensor*> attention;
+        const auto record_attention = [&](ggml_backend_sched_t scheduler, ggml_cgraph* copy) {
+            measured_scheduler = scheduler;
+            for (int i = 0; i < ggml_graph_n_nodes(copy); ++i) {
+                auto* node = ggml_graph_node(copy, i);
+                if (node->op == GGML_OP_SOFT_MAX) {
+                    attention.insert(attention.end(), {node->view_src, node});
+                } else if (node->op == GGML_OP_MUL_MAT && node->src[1]->op == GGML_OP_SOFT_MAX) {
+                    attention.push_back(node);
+                }
+            }
+        };
+        const auto measurement = workspace.measure(graph, external, record_attention, false, true, {});
+        ComputePlan plan{ggml_graph_n_nodes(graph), {}, {}};
         for (const auto& buffer : measurement.buffers) {
-            bytes.push_back(buffer.bytes);
+            plan.buffer_bytes.push_back(buffer.bytes);
         }
-        require(!bytes.empty() && bytes.front() != 0, "model compute estimate");
+        require(!plan.buffer_bytes.empty() && plan.buffer_bytes.front() != 0, "model compute estimate");
+        require(measured_scheduler != nullptr && !attention.empty(), "model attention placement");
+        for (auto* node : attention) {
+            auto* assigned = ggml_backend_sched_get_tensor_backend(measured_scheduler, node);
+            require(assigned != nullptr, "unscheduled attention stage");
+            plan.attention_backends.emplace_back(ggml_backend_name(assigned));
+        }
         if (sd_backend_is(backend, "Vulkan")) {
             // Plan the full graph on Vulkan buffers even when lavapipe would put
             // multi-GiB tensors on CPU due to its storage buffer range.
@@ -478,33 +497,39 @@ struct PlanningModel : Model {
             ggml_gallocr_reserve_n_size(allocator, graph, nullptr, nullptr, &device_bytes);
             ggml_gallocr_free(allocator);
             require(device_bytes != 0, "Vulkan allocator estimate");
-            bytes.push_back(device_bytes);
+            plan.buffer_bytes.push_back(device_bytes);
             for (auto* weight = ggml_get_first_tensor(this->params_ctx); weight != nullptr;
                  weight = ggml_get_next_tensor(this->params_ctx, weight)) {
                 weight->data = nullptr;
             }
         }
-        return {ggml_graph_n_nodes(graph), bytes};
+        return plan;
     }
 };
 
 int check_planning(ggml_backend_t backend) {
     const auto block_bytes = ggml_backend_buft_get_max_size(ggml_backend_get_default_buffer_type(backend));
     std::printf("%s allocator block bytes: %zu\n", ggml_backend_name(backend), block_bytes);
-    auto compare = [&](const char* model, int size, auto& runner, const auto& build) {
+    auto compare = [&](const char* model, int size, auto& runner, const auto& build, size_t allowed_growth = 0) {
         sd_dart_flash_attention_set_bounds(0, 0, false);
         const auto base = runner.measure(backend, false, build);
         sd_dart_attention_test_use_defaults(!sd_backend_is(backend, "Vulkan"));
         const auto head = runner.measure(backend, true, build);
         const std::string name = std::string(model) + " " + std::to_string(size);
-        std::printf("%s: nodes %d -> %d\n", name.c_str(), base.first, head.first);
-        require(head.first <= base.first, name + ": compute plan grew");
-        require(head.second.size() == base.second.size(), name + ": compute backends changed");
-        for (size_t i = 0; i < base.second.size(); ++i) {
-            const bool device_only = sd_backend_is(backend, "Vulkan") && i + 1 == base.second.size();
+        std::printf("%s: %d -> %d nodes\n", name.c_str(), base.nodes, head.nodes);
+        require(head.nodes == base.nodes, name + ": node count changed");
+        require(head.attention_backends == base.attention_backends, name + ": attention placement changed");
+        std::printf("  %zu of %zu attention stages scheduled on %s\n",
+                    static_cast<size_t>(std::count(head.attention_backends.begin(), head.attention_backends.end(),
+                                                   ggml_backend_name(backend))),
+                    head.attention_backends.size(), ggml_backend_name(backend));
+        require(head.buffer_bytes.size() == base.buffer_bytes.size(), name + ": compute backends changed");
+        for (size_t i = 0; i < base.buffer_bytes.size(); ++i) {
+            const bool device_only = sd_backend_is(backend, "Vulkan") && i + 1 == base.buffer_bytes.size();
             std::printf("  %s %zu bytes: %zu -> %zu\n", device_only ? "Vulkan-only" : "scheduler buffer",
-                        i, base.second[i], head.second[i]);
-            require(head.second[i] <= base.second[i], name + ": compute buffer grew");
+                        i, base.buffer_bytes[i], head.buffer_bytes[i]);
+            require(head.buffer_bytes[i] <= base.buffer_bytes[i] + (device_only ? 0 : allowed_growth),
+                    name + ": compute buffer grew beyond the allowed difference");
         }
     };
 
@@ -517,6 +542,35 @@ int check_planning(ggml_backend_t backend) {
     PlanningModel<UNetModelRunner> unet(backend, {}, "unet");
     const sd::Tensor<float> latent({192, 192, 4, 1}), time({1}), context({768, 77, 1});
     compare("SD1 UNet", 1536, unet, [&] { return unet.build_graph(latent, time, context); });
+    // The callback gives up Chroma's extension fusion. Keep that overhead bounded
+    // separately from the score allocation and placement invariants.
+    constexpr size_t chroma_max_fusion_growth = 128ull << 20;
+    const String2TensorStorage chroma_metadata{
+        {"chroma.double_blocks.18.shape", {}},
+        {"chroma.single_blocks.37.shape", {}},
+    };
+    PlanningModel<Flux::FluxRunner> chroma(backend, chroma_metadata, "chroma", VERSION_CHROMA);
+    chroma.set_attention_type(SDAttentionType::DEFAULT);
+    const sd::Tensor<float> text_context({4096, 512, 1}), padding_mask({512}), guidance({1});
+    for (const int size : {1024, 1536}) {
+        const sd::Tensor<float> image_latent({size / 8, size / 8, 16, 1});
+        const int64_t image_axis = size / 16;
+        const int64_t tokens = image_axis * image_axis + 512;
+        compare("masked Chroma", size, chroma, [&] {
+            auto* graph = chroma.build_graph(image_latent, time, text_context, {}, padding_mask, guidance);
+            int softmaxes = 0;
+            for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+                const auto* node = ggml_graph_node(graph, i);
+                if (node->op == GGML_OP_SOFT_MAX) {
+                    require(node->ne[0] == tokens && node->ne[1] == tokens && node->ne[2] == 24,
+                            "masked Chroma score shape changed");
+                    ++softmaxes;
+                }
+            }
+            require(softmaxes == 57, "masked Chroma attention block count");
+            return graph;
+        }, chroma_max_fusion_growth);
+    }
     return 0;
 }
 
