@@ -46,7 +46,7 @@ def write_gguf_lora(path: Path, entries: dict) -> None:
 
 
 def write_pickle_lora(path: Path, entries: dict) -> None:
-    from test_torch_zip_lookup import integer, pickle_data, string
+    from tests.test_torch_zip_lookup import integer, pickle_data, string
 
     def integer_tuple(values):
         return b"(" + b"".join(map(integer, values)) + b"t"

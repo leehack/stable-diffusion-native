@@ -310,7 +310,7 @@ endif()
 
 # Probes of the runtime's compiled internals, built by their tests.
 find_package(Threads)
-foreach(probe graph_eval_callback_test flash_attention_split_test weight_cleanup_test)
+foreach(probe graph_eval_callback_test flash_attention_split_test weight_cleanup_test adapter_weight_types_test)
     add_executable(sd_${probe} EXCLUDE_FROM_ALL tests/native/${probe}.cpp $<TARGET_OBJECTS:stable-diffusion>)
     target_include_directories(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
     target_compile_definitions(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>")
