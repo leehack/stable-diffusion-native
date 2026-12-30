@@ -1,4 +1,4 @@
-"""Flash attention is bounded per node and per submission (llamadart#3457).
+"""Attention is bounded per node and per submission (stable-diffusion-native#112).
 
 The probe links the runtime's objects. On every device it compares attention
 split into query pieces with the whole node, counts the cuts, and checks that a
@@ -28,23 +28,35 @@ class FlashAttentionSplitTest(unittest.TestCase):
                                  text=True, timeout=120).stdout
         cls.devices = listing.split()
 
-    def test_attention_is_split_and_cut_at_the_bound(self) -> None:
+    def check_attention(self, mode: str) -> None:
         for device in self.devices:
             if device == "BLAS":
                 continue
             with self.subTest(device=device):
-                result = subprocess.run([str(self.probe), device], capture_output=True,
+                result = subprocess.run([str(self.probe), device, mode], capture_output=True,
                                         text=True, timeout=600)
                 report = f"exit {result.returncode}\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}"
                 self.assertEqual(0, result.returncode, report)
                 # GitHub's virtual Mac GPU has no flash attention.
-                if device != "CPU" and result.stdout.split()[-1:] == ["UNSUPPORTED"]:
+                if mode != "regular" and device != "CPU" and result.stdout.split()[-1:] == ["UNSUPPORTED"]:
                     self.skipTest(f"{device} has no flash attention")
                 outcome = result.stdout.split()[-2:]
                 self.assertEqual("OK", outcome[0], report)
                 # The CPU kernels always fuse the probe's group.
                 if device == "CPU":
                     self.assertEqual("fused", outcome[1], report)
+
+    def test_regular_attention(self) -> None:
+        self.check_attention("regular")
+
+    def test_unmasked_flash_attention(self) -> None:
+        self.check_attention("flash")
+
+    def test_broadcast_mask_flash_attention(self) -> None:
+        self.check_attention("broadcast")
+
+    def test_per_query_mask_flash_attention(self) -> None:
+        self.check_attention("per-query")
 
 
 if __name__ == "__main__":

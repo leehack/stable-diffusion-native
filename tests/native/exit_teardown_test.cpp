@@ -2349,6 +2349,10 @@ ggml_tensor* ggml_graph_node(ggml_cgraph*, int) {
     return nullptr;
 }
 
+ggml_tensor* ggml_set_name(ggml_tensor* tensor, const char*) {
+    return tensor;
+}
+
 const char* sd_get_last_error() {
     return "";
 }

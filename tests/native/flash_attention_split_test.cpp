@@ -1,12 +1,4 @@
-// Checks the bound on flash attention work: queries attended in pieces, cuts by
-// the work since the last one, and graphs that keep no callback.
-//
-// Usage: flash_attention_split_test devices
-//        flash_attention_split_test <device>
-//
-// Prints `OK fused|unfused cuts` on success, where the first word says whether
-// the device has a fusion kernel to keep, or `UNSUPPORTED` for a device without
-// flash attention, which the runtime never gives such a node.
+// Exercises query pieces and submission cuts with the runtime backends.
 
 #include "core/ggml_extend.h"
 #include "core/ggml_extend_backend.h"
@@ -26,7 +18,6 @@ namespace {
 constexpr int64_t kDim = 128, kHeads = 2, kKeys = 32;
 // The work of one query row: 2 * heads * (key + value width) * keys.
 constexpr uint64_t kRow   = 2 * kHeads * kDim * kKeys;
-constexpr uint64_t kNever = UINT64_MAX;
 
 void require(bool condition, const std::string& what) {
     if (!condition) {
@@ -37,13 +28,15 @@ void require(bool condition, const std::string& what) {
 
 struct Built {
     int nodes = 0;
-    // Query rows of each flash attention node, in graph order.
+    // Query rows and arithmetic work per attention piece.
     std::vector<int64_t> pieces;
     std::vector<uint64_t> work;
     // Whether RMS norm, multiply and RoPE ran as one kernel.
     bool fused = false;
+    bool used_flash = false;
     std::vector<float> output;
     uint64_t cuts = 0;
+    size_t compute_bytes = 0;
 };
 
 std::vector<float> pattern(size_t size, float step) {
@@ -62,14 +55,21 @@ struct Runner : GGMLRunner {
     std::string get_desc() override { return "flash_attention_split_test"; }
 
     // A fusible group feeds the queries, so fusion shows on the same graph.
-    Built run(int64_t queries, bool masked = false, bool flash = true) {
+    Built run(int64_t queries, int64_t mask_rows = 0, bool flash = true,
+              int64_t dim = kDim, int64_t heads = kHeads, int64_t keys = kKeys,
+              bool interleave = false) {
         set_attention_type(flash ? SDAttentionType::FLASH : SDAttentionType::DEFAULT);
-        const auto x      = pattern(kDim * queries, 0.37f);
-        const auto weight = pattern(kDim, 1.1f);
-        const auto k      = pattern(kDim * kKeys, 0.71f);
-        const auto v      = pattern(kDim * kKeys, 0.53f);
-        const auto mask   = std::vector<float>(kKeys * queries, 0.f);
-        std::vector<float> pe(2 * 2 * (kDim / 2) * queries);
+        const auto x      = pattern(dim * queries, 0.37f);
+        const auto weight = pattern(dim, 1.1f);
+        const auto k      = pattern(dim * keys, 0.71f);
+        const auto v      = pattern(dim * keys, 0.53f);
+        auto mask         = pattern(keys * mask_rows, 0.143f);
+        for (size_t i = 0; i < mask.size(); ++i) {
+            if ((i % keys + i / keys * 3) % 7 == 0) {
+                mask[i] = -100.f;
+            }
+        }
+        std::vector<float> pe(2 * 2 * (dim / 2) * queries);
         for (size_t i = 0; i < pe.size(); i += 4) {
             pe[i] = pe[i + 3] = std::cos(static_cast<float>(i % 97) / 16.f);
             pe[i + 2]         = std::sin(static_cast<float>(i % 97) / 16.f);
@@ -78,31 +78,64 @@ struct Runner : GGMLRunner {
         Built built;
         ggml_tensor* norm = nullptr;
         auto graph        = [&] {
-            // Far fewer nodes than one-row pieces need.
-            ggml_cgraph* gf = new_graph_custom(64);
+            ggml_cgraph* gf = new_graph_custom(flash ? 64 : 8192);
             auto input      = [&](const std::vector<float>& data, int64_t a, int64_t b, int64_t c, int64_t d) {
                 auto tensor = ggml_new_tensor_4d(compute_ctx, GGML_TYPE_F32, a, b, c, d);
                 set_backend_tensor_data(tensor, data.data());
                 return tensor;
             };
             auto runner_ctx = get_context(gf);
-            norm            = ggml_rms_norm(compute_ctx, input(x, kDim, 1, queries, 1), 1e-6f);
-            auto mul        = ggml_mul(compute_ctx, norm, input(weight, kDim, 1, 1, 1));
-            auto rope       = ggml_ext_rope_apply(&runner_ctx, mul, input(pe, 2, 2, kDim / 2, queries), false);
-            auto q          = ggml_reshape_3d(compute_ctx, rope, kDim, queries, 1);
-            auto out        = ggml_ext_attention_ext(&runner_ctx, q, input(k, kDim, kKeys, 1, 1), input(v, kDim, kKeys, 1, 1), kHeads,
-                                              masked ? input(mask, kKeys, queries, 1, 1) : nullptr, false,
-                                              runner_ctx.attn_type);
+            norm            = ggml_rms_norm(compute_ctx, input(x, dim, 1, queries, 1), 1e-6f);
+            auto mul        = ggml_mul(compute_ctx, norm, input(weight, dim, 1, 1, 1));
+            auto rope       = ggml_ext_rope_apply(&runner_ctx, mul, input(pe, 2, 2, dim / 2, queries), false);
+            auto q          = ggml_reshape_3d(compute_ctx, rope, dim, queries, 1);
+            auto out        = ggml_ext_attention_ext(&runner_ctx, q, input(k, dim, keys, 1, 1), input(v, dim, keys, 1, 1),
+                                                      heads, mask_rows ? input(mask, keys, mask_rows, 1, 1) : nullptr,
+                                                      false, runner_ctx.attn_type);
             ggml_build_forward_expand(gf, out);
             built.nodes = ggml_graph_n_nodes(gf);
             built.pieces.clear();
             built.work.clear();
+            built.used_flash = false;
             for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
                 const ggml_tensor* node = ggml_graph_node(gf, i);
-                if (node->op != GGML_OP_FLASH_ATTN_EXT)
-                    continue;
-                built.pieces.push_back(node->src[0]->ne[1]);
-                built.work.push_back(node->src[0]->ne[1] * kRow);
+                if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_SOFT_MAX) {
+                    const bool flash_node = node->op == GGML_OP_FLASH_ATTN_EXT;
+                    built.used_flash |= flash_node;
+                    const auto rows = flash_node ? node->src[0]->ne[1] : node->ne[1];
+                    built.pieces.push_back(rows);
+                    built.work.push_back(4 * uint64_t(dim) * keys * rows);
+                }
+            }
+            if (interleave) {
+                std::vector<ggml_tensor*> scores;
+                std::vector<ggml_tensor*> probabilities;
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    auto* node = ggml_graph_node(gf, i);
+                    if (node->op == GGML_OP_SOFT_MAX) {
+                        scores.push_back(node->view_src);
+                        probabilities.push_back(node);
+                    }
+                }
+                auto* projection = ggml_mul_mat(compute_ctx, q, q);
+                auto* plain = ggml_new_graph_custom(compute_ctx, 64, false);
+                ggml_build_forward_expand(plain, projection);
+                uint64_t pending = 0;
+                sd_graph_eval_callback_t callback = nullptr;
+                void* data = nullptr;
+                sd_dart_graph_eval_select(plain, false, &pending, &callback, &data);
+                require(!callback, "non-attention projection installed a callback");
+
+                sd_dart_graph_eval_select(gf, false, &pending, &callback, &data);
+                require(callback && data, "interleaved regular graph has no callback");
+                require(scores.size() == 5, "interleaved regular pieces");
+                require(!callback(projection, true, data) && pending == 0, "projection counted as attention");
+                // The Vulkan optimizer can advance independent score matmuls.
+                // Four full scores must reach the bound before any softmax.
+                for (size_t i = 0; i < 4; ++i) {
+                    require(callback(scores[i], true, data) == (i == 3), "interleaved score cut " + std::to_string(i));
+                }
+                require(!callback(probabilities.front(), true, data) && pending > 0, "softmax work omitted");
             }
             return gf;
         };
@@ -112,6 +145,8 @@ struct Runner : GGMLRunner {
         };
         const uint64_t cuts = sd_dart_graph_split_cuts();
         auto result         = compute(graph, 2, false, false, inspect);
+        built.compute_bytes = reusable_compute_buffer_bytes();
+        runner_end();
         require(result.has_value(), "compute");
         built.output = {result->data(), result->data() + result->numel()};
         built.cuts   = sd_dart_graph_split_cuts() - cuts;
@@ -120,11 +155,11 @@ struct Runner : GGMLRunner {
 };
 
 // Within F16 rounding: a GPU may run a node of one row with another kernel.
-bool close(const std::vector<float>& a, const std::vector<float>& b) {
+bool close(const std::vector<float>& a, const std::vector<float>& b, float epsilon = 1e-3f) {
     if (a.empty() || a.size() != b.size())
         return false;
     for (size_t i = 0; i < a.size(); ++i)
-        if (std::fabs(a[i] - b[i]) > 1e-3f)
+        if (!(std::fabs(a[i] - b[i]) <= epsilon))
             return false;
     return true;
 }
@@ -162,7 +197,7 @@ bool supports_flash_attention(ggml_backend_t backend) {
     return supported;
 }
 
-int check(ggml_backend_t backend) {
+int check_flash(ggml_backend_t backend) {
     if (!supports_flash_attention(backend)) {
         std::puts("UNSUPPORTED");
         return 0;
@@ -178,15 +213,9 @@ int check(ggml_backend_t backend) {
     check_pieces(runner, 90, kRow - 1, std::vector<int64_t>(90, 1));
     check_pieces(runner, 1, kRow - 1, {1});
 
-    sd_dart_flash_attention_set_bounds(64 * kRow, 0, true);
-    require(runner.run(200, true).pieces == std::vector<int64_t>{200}, "masked attention was split");
-    require(runner.run(200, false, false).pieces.empty(), "flash off built flash attention");
-
     const bool vulkan = sd_backend_is(backend, "Vulkan");
     sd_dart_flash_attention_set_bounds(0, 0, true);
-    const Built plain        = runner.run(200);
-    const Built plain_masked = runner.run(200, true);
-    const Built flash_off    = runner.run(200, false, false);
+    const Built plain = runner.run(200);
 
     // Under the bound, or not counted: no callback, the same nodes and fusion.
     auto kept = [&](const Built& built, const Built& reference, const char* what) {
@@ -197,10 +226,6 @@ int check(ggml_backend_t backend) {
     };
     sd_dart_flash_attention_set_bounds(200 * kRow, 200 * kRow + 1, true);
     kept(runner.run(200), plain, "small graph");
-    sd_dart_flash_attention_set_bounds(64 * kRow, 1, true);
-    kept(runner.run(200, false, false), flash_off, "flash off");
-    sd_dart_flash_attention_set_bounds(kNever, 1, true);
-    kept(runner.run(200, true), plain_masked, "masked");
     if (!vulkan) {
         // The shipped bounds leave every other backend alone, however small.
         sd_dart_flash_attention_set_bounds(1, 1, false);
@@ -239,12 +264,100 @@ int check(ggml_backend_t backend) {
     return 0;
 }
 
+int check_masked_flash(ggml_backend_t backend, int64_t mask_rows) {
+    if (!supports_flash_attention(backend)) {
+        std::puts("UNSUPPORTED");
+        return 0;
+    }
+    Runner runner(backend);
+    sd_dart_flash_attention_set_bounds(0, 0, true);
+    const Built whole = runner.run(200, mask_rows);
+    require(whole.used_flash && whole.pieces == std::vector<int64_t>{200}, "unsplit masked flash");
+    sd_dart_flash_attention_set_bounds(64 * kRow, 64 * kRow, true);
+    const Built split = runner.run(200, mask_rows);
+    require(split.used_flash && split.pieces == (std::vector<int64_t>{64, 64, 64, 8}),
+            "masked flash pieces" + list(split.pieces));
+    require(split.cuts == 3, "masked flash cuts: " + std::to_string(split.cuts));
+    require(close(whole.output, split.output), "masked flash output differs");
+    if (!sd_backend_is(backend, "Vulkan")) {
+        sd_dart_flash_attention_set_bounds(1, 1, false);
+        const Built untouched = runner.run(200, mask_rows);
+        require(untouched.pieces == whole.pieces && untouched.nodes == whole.nodes && untouched.cuts == 0 &&
+                    untouched.fused == whole.fused && untouched.output == whole.output,
+                "non-Vulkan masked flash changed");
+    }
+    std::printf("OK %s\n", whole.fused ? "fused" : "unfused");
+    return 0;
+}
+
+int check_regular(ggml_backend_t backend) {
+    constexpr int64_t heads = 4;
+    constexpr uint64_t score_row = kKeys * heads * 256;
+    Runner runner(backend);
+    const bool vulkan = sd_backend_is(backend, "Vulkan");
+    const float tolerance = sd_backend_is(backend, "CPU") ? 1e-5f : 1e-3f;
+    for (const int64_t mask_rows : {0, 1, 200}) {
+        const auto name = "regular mask rows " + std::to_string(mask_rows);
+        sd_dart_flash_attention_set_bounds(0, 0, true);
+        const Built whole = runner.run(200, mask_rows, false, kDim, heads);
+        require(!whole.used_flash && whole.pieces == std::vector<int64_t>{200}, name + ": unsplit");
+        sd_dart_flash_attention_set_bounds(64 * kRow, 64 * score_row, true);
+        const Built split = runner.run(200, mask_rows, false, kDim, heads);
+        require(split.pieces == (std::vector<int64_t>{64, 64, 64, 8}), name + ": pieces" + list(split.pieces));
+        require(split.cuts > 0 && !split.fused, name + ": score work did not cut");
+        if (sd_backend_is(backend, "CPU")) {
+            require(split.cuts == 3, name + ": expected one cut per full piece, got " + std::to_string(split.cuts));
+        }
+        require(close(whole.output, split.output, tolerance), name + ": split output differs");
+
+        sd_dart_flash_attention_set_bounds(64 * kRow, 100 * score_row, true);
+        const Built small = runner.run(200, mask_rows, false, kDim, heads);
+        require(small.cuts == 0 && small.fused == whole.fused, name + ": small regular graph lost fusion");
+
+        sd_dart_flash_attention_set_bounds(64 * kRow, 100 * score_row, true, 200 * score_row);
+        const Built total = runner.run(200, mask_rows, false, kDim, heads);
+        require(total.cuts > 0 && !total.fused, name + ": regular graph total did not activate cutting");
+
+        if (!vulkan) {
+            sd_dart_flash_attention_set_bounds(1, 1, false);
+            const Built untouched = runner.run(200, mask_rows, false, kDim, heads);
+            require(untouched.pieces == whole.pieces && untouched.nodes == whole.nodes && untouched.cuts == 0 &&
+                        untouched.fused == whole.fused && untouched.output == whole.output,
+                    name + ": non-Vulkan graph changed");
+        }
+    }
+
+    // Keep the VAE's head width, with fewer spatial tokens and a scaled bound.
+    constexpr int64_t vae_width = 512, vae_rows = 640, vae_piece = 128;
+    constexpr uint64_t vae_row = 4 * vae_width * vae_rows;
+    sd_dart_flash_attention_set_bounds(0, 0, true);
+    const Built vae_whole = runner.run(vae_rows, 0, false, vae_width, 1, vae_rows);
+    sd_dart_flash_attention_set_bounds(vae_piece * vae_row, vae_piece * vae_row, true);
+    const Built vae_split = runner.run(vae_rows, 0, false, vae_width, 1, vae_rows);
+    require(vae_split.pieces == std::vector<int64_t>(5, vae_piece), "VAE pieces" + list(vae_split.pieces));
+    require(vae_split.cuts > 0, "VAE arithmetic work did not cut");
+    require(close(vae_whole.output, vae_split.output, tolerance), "VAE split output differs");
+    if (sd_backend_is(backend, "CPU")) {
+        require(vae_split.compute_bytes > 0 && vae_split.compute_bytes <= vae_whole.compute_bytes,
+                "VAE compute buffer grew");
+        std::printf("VAE compute bytes: %zu -> %zu\n", vae_whole.compute_bytes, vae_split.compute_bytes);
+    }
+
+    if (sd_backend_is(backend, "CPU")) {
+        sd_dart_flash_attention_set_bounds(64 * kRow, 64 * score_row, true);
+        runner.run(264, 0, false, kDim, heads, kKeys, true);
+    }
+    sd_dart_flash_attention_set_bounds(0, 0, true);
+    std::printf("OK %s\n", runner.run(200, 0, false).fused ? "fused" : "unfused");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     ggml_backend_load_all();
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: %s devices | <device>\n", argv[0]);
+    if (argc != 3 && !(argc == 2 && std::strcmp(argv[1], "devices") == 0)) {
+        std::fprintf(stderr, "usage: %s devices | <device> <probe>\n", argv[0]);
         return 2;
     }
     if (std::strcmp(argv[1], "devices") == 0) {
@@ -256,7 +369,16 @@ int main(int argc, char** argv) {
                                                               : ggml_backend_init_by_name(argv[1], nullptr);
     require(backend != nullptr, "backend");
     sd_ggml_register_extensions(backend);
-    const int status = check(backend);
+    const std::string probe = argv[2];
+    int status;
+    if (probe == "regular") {
+        status = check_regular(backend);
+    } else if (probe == "flash") {
+        status = check_flash(backend);
+    } else {
+        require(probe == "broadcast" || probe == "per-query", "unknown probe " + probe);
+        status = check_masked_flash(backend, probe == "broadcast" ? 1 : 200);
+    }
     ggml_backend_free(backend);
     return status;
 }

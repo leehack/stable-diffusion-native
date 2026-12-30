@@ -572,39 +572,47 @@ least the threshold. Each heavy node then runs in a command buffer of its own.
 
 | Function | Behavior |
 | --- | --- |
-| `sd_dart_graph_split_set_threshold` | Sets the threshold in elements; 0 disables splitting. Callable from any thread. |
+| `sd_dart_graph_split_set_threshold` | Sets the threshold in elements. 0 disables the element rule. Callable from any thread. |
 | `sd_dart_graph_split_threshold` | The threshold in effect. |
-| `sd_dart_graph_split_cuts` | Cuts made since the process started, including the flash attention bound's, so a caller can tell that splitting happened. |
+| `sd_dart_graph_split_cuts` | Cuts made since the process started, including the Vulkan attention cuts, so a caller can tell that splitting happened. |
 
 - **Default.** 2^26 elements in a Metal build for iOS, 0 elsewhere, where
-  nothing is installed; Vulkan has the flash attention bound below.
+  the element rule installs no callback. Vulkan also uses the attention bound below.
 - **Installation.** `sd_dart_ctx_create_v2` and `sd_dart_generate_image_v2` install
   the callback once when the threshold is nonzero; it stays registered, and
-  graphs computed at a later threshold of 0 run without it.
+  a later threshold of 0 disables the element rule for new graphs.
 - **Conflicts.** Upstream has one such callback, so installing it replaces
   another, such as importance-matrix collection, and upstream ignores it with
   several devices.
 - **Results.** The CPU image is identical. On Metal, ending a buffer can change
   float rounding by a few 8-bit levels.
 
-#### Flash attention bound
+#### Attention submission bound
 
-A flash attention node runs in one Vulkan submission, which at high resolutions
-lasts long enough for Windows to reset the driver
-([llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). On a
-Vulkan device the library therefore:
+Vulkan can batch enough attention work into one submission to trip the Windows
+GPU watchdog ([#112](https://github.com/leehack/stable-diffusion-native/issues/112),
+[llamadart #3457](https://github.com/leehack/llamadart/issues/3457)). The runtime
+splits query rows into pieces targeting at most 128 GFLOP each, with at least
+one row per piece. A regular attention piece also targets at most 2^29 score
+elements. Both paths handle per-key broadcast masks like Chroma's DiT mask
+and masks with one row per query. Tiled flash attention is counted as built.
 
-- attends unmasked queries in pieces of at most 128 GFLOP each, and
-- for a graph whose unmasked flash attention totals 120 GFLOP or more, ends the
-  submission whenever the work since the last cut reaches that.
+The runtime installs a graph callback when flash attention totals at least 120 GFLOP,
+one regular attention piece reaches 120 billion work units, or regular
+attention in the graph totals 1 trillion work units. A regular piece's work is
+the larger of its FLOP count and 256 times its number of score elements. It
+charges work at the score matmul, softmax and value matmul so reordered
+matmuls count in the submission that runs them. The callback ends a submission
+when combined work since the last cut reaches 120 billion.
 
-A graph that is cut runs without ggml's kernel fusion and needs more memory,
-which the memory estimate includes. Smaller graphs, runs without flash
-attention and other backends keep their nodes and get no callback from this
-bound. A callback that other code registers replaces the cuts, not the pieces.
-Masked attention is neither split nor counted, so a large masked graph, as
-Chroma's is with its default DiT mask, can still exceed the watchdog. Tiled
-attention is counted but not split.
+Graphs with a callback give up ggml's extension kernel fusion. The compute
+memory estimate accounts for the resulting allocation and the smaller
+attention pieces. Graphs below the activation thresholds keep their fusion.
+For example, SDXL denoising at 512 and 1024 with flash attention off keeps its
+original graph. Vulkan AutoencoderKL attention at 1024 and larger can use
+smaller pieces and produce different rounding. These bounds apply only to
+Vulkan. A separately registered callback takes precedence over the built-in
+cuts.
 
 `tests/test_graph_split_runtime.py` generates with the tiny test model at
 several thresholds on the CPU and on each GPU. Whether the split clears the
