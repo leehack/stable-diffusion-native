@@ -917,6 +917,9 @@ the reason in `sd_dart_last_error()`.
 Both image generation exports refuse an unreadable, target-less or
 unmatched adapter. Each targeted diffusion or text-encoder component must
 have a matching weight. TAESD-only adapters are refused in every apply mode.
+So are adapters that need a weight stored as an integer, or as another type
+ggml cannot compute with; the error names the file, type and tensor. Integer
+`alpha` and `scale` values are fine.
 Explicit `merge` refuses FP8 layouts the runtime cannot write back into.
 Use `auto` for upstream's backend-dependent selection between `merge` and
 `forward`.

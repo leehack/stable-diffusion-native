@@ -12,6 +12,7 @@ downloaded.
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import subprocess
@@ -19,6 +20,7 @@ import sys
 import struct
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from tests import test_fp8_runtime as fixtures
@@ -27,6 +29,40 @@ REPO_ROOT = fixtures.REPO_ROOT
 build = fixtures.build
 PROBE = REPO_ROOT / "tests" / "native" / "lora_required_runtime_test.cpp"
 MODES = ("forward", "merge")
+
+
+def write_gguf_lora(path: Path, entries: dict) -> None:
+    header = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(entries), 0))
+    data = bytearray()
+    for name, (shape, tensor_type, weights) in entries.items():
+        encoded = name.encode()
+        header.extend(struct.pack("<Q", len(encoded)) + encoded)
+        header.extend(struct.pack("<I", len(shape)))
+        header.extend(struct.pack(f"<{len(shape)}Q", *reversed(shape)))
+        header.extend(struct.pack("<IQ", tensor_type, len(data)))
+        data.extend(weights)
+        data.extend(bytes(-len(data) % 32))
+    path.write_bytes(header + bytes(-len(header) % 32) + data)
+
+
+def write_pickle_lora(path: Path, entries: dict) -> None:
+    from tests.test_torch_zip_lookup import integer, pickle_data, string
+
+    def integer_tuple(values):
+        return b"(" + b"".join(map(integer, values)) + b"t"
+
+    tensors = []
+    with zipfile.ZipFile(path, "w") as archive:
+        for index, (name, (shape, storage_type, weights)) in enumerate(entries.items()):
+            strides = [math.prod(shape[i + 1:]) for i in range(len(shape))]
+            tensors.append(
+                string(name) + b"ctorch._utils\n_rebuild_tensor_v2\n((" +
+                string("storage") + f"ctorch\n{storage_type}\n".encode() + string(str(index)) +
+                string("cpu") + integer(math.prod(shape)) + b"tQ" + integer(0) +
+                integer_tuple(shape) + integer_tuple(strides) + b"\x89ccollections\nOrderedDict\n)RtR"
+            )
+            archive.writestr(f"archive/data/{index}", weights)
+        archive.writestr("archive/data.pkl", pickle_data(tensors))
 
 
 class LoraRequiredRuntimeTest(unittest.TestCase):
@@ -109,6 +145,87 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
         cls.loras["mixed"] = work / "mixed.safetensors"
         fixtures.write_safetensors(cls.loras["mixed"], entries, blobs)
 
+        header, raw = fixtures.read_safetensors(cls.loras["linear"])
+        down = f"{fixtures.LINEAR_TARGET}.lora_down.weight"
+        up = f"{fixtures.LINEAR_TARGET}.lora_up.weight"
+        blobs = {name: raw[begin:end] for name, info in header.items()
+                 for begin, end in [info["data_offsets"]]}
+        cls.integer_loras = {}
+        for dtype, code in (("I8", "b"), ("I32", "i"), ("I64", "q"), ("F64", "d")):
+            key = f"safetensors-{dtype.lower()}"
+            cls.loras[key] = work / f"{key}.safetensors"
+            integer_header = {name: dict(info) for name, info in header.items()}
+            integer_header[down]["dtype"] = dtype
+            fixtures.write_safetensors(
+                cls.loras[key], integer_header,
+                {**blobs, down: struct.pack(f"<{math.prod(header[down]['shape'])}{code}",
+                                          *([1] * math.prod(header[down]["shape"])))})
+            if dtype != "F64":
+                cls.integer_loras[key] = dtype.lower()
+        for dtype in ("F32", "BF16"):
+            key = f"safetensors-{dtype.lower()}"
+            cls.loras[key] = work / f"{key}.safetensors"
+            fixtures.write_lora(cls.loras[key], fixtures.LINEAR_TARGET, linear_shape, dtype)
+
+        # A matching target with no complementary factor, an absent layer, and a scalar
+        # with no adapter meaning all reach the LoRA runner without contributing to its graph.
+        extra = {
+            f"{fixtures.LINEAR_TARGET}.unused_integer": [1],
+            "model.diffusion_model.no_such_layer.lora_down.weight": [4, 32],
+            "model.diffusion_model.t_embedder.mlp.0.lora_down.weight": [4, 32],
+        }
+        cls.loras["ignored-integer"] = work / "ignored-integer.safetensors"
+        fixtures.write_safetensors(
+            cls.loras["ignored-integer"],
+            {**header, **{name: {"dtype": "I32", "shape": shape} for name, shape in extra.items()}},
+            {**blobs, **{name: bytes(4 * math.prod(shape)) for name, shape in extra.items()}})
+        for dtype, fmt in (("float", ("F32", "f", "F32", "f")),
+                           ("integer", ("I32", "i", "I64", "q"))):
+            alpha, scale = (f"{fixtures.LINEAR_TARGET}.{kind}" for kind in ("alpha", "scale"))
+            cls.loras[f"{dtype}-scalars"] = work / f"{dtype}-scalars.safetensors"
+            fixtures.write_safetensors(
+                cls.loras[f"{dtype}-scalars"],
+                {**header, alpha: {"dtype": fmt[0], "shape": []},
+                 scale: {"dtype": fmt[2], "shape": []}},
+                {**blobs, alpha: struct.pack("<" + fmt[1], 4),
+                 scale: struct.pack("<" + fmt[3], 2)})
+
+        down_shape, up_shape = header[down]["shape"], header[up]["shape"]
+        for dtype, type_id, size in (("i8", 24, 1), ("i16", 25, 2), ("i32", 26, 4),
+                                     ("i64", 27, 8), ("f64", 28, 8),
+                                     ("q8_0", 8, 34), ("q8_1", 9, 36)):
+            key = f"gguf-{dtype}"
+            cls.loras[key] = work / f"{key}.gguf"
+            if dtype == "q8_0":
+                payload = (struct.pack("<e", 0.25) + bytes([1] * 32)) * down_shape[0]
+            elif dtype == "q8_1":
+                payload = bytes(down_shape[0] * size)
+            else:
+                payload = bytes(math.prod(down_shape) * size)
+            write_gguf_lora(cls.loras[key], {down: (down_shape, type_id, payload),
+                                            up: (up_shape, 1, blobs[up])})
+            if dtype != "q8_0":
+                cls.integer_loras[key] = dtype
+
+        for dtype, storage, width in (("i32", "IntStorage", 4), ("i64", "LongStorage", 8)):
+            key = f"pickle-{dtype}"
+            cls.loras[key] = work / f"{key}.pt"
+            write_pickle_lora(cls.loras[key], {
+                down: (down_shape, storage, bytes(math.prod(down_shape) * width)),
+                up: (up_shape, "HalfStorage", blobs[up]),
+            })
+            cls.integer_loras[key] = dtype
+
+        header, raw = fixtures.read_safetensors(cls.model)
+        target = f"{fixtures.LINEAR_TARGET}.weight"
+        blobs = {name: raw[begin:end] for name, info in header.items()
+                 for begin, end in [info["data_offsets"]]}
+        header[target]["dtype"] = "I8"
+        count = math.prod(header[target]["shape"])
+        blobs[target] = (bytes((255, 0, 1, 0)) * ((count + 3) // 4))[:count]
+        cls.models["plain-i8"] = work / "pixart-plain-i8.safetensors"
+        fixtures.write_safetensors(cls.models["plain-i8"], header, blobs)
+
     @classmethod
     def tearDownClass(cls) -> None:
         if hasattr(cls, "directory"):
@@ -122,12 +239,12 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
 
     def run_calls(self, mode: str, calls: str, *loras: str, replacement: str | None = None,
                   model: Path | None = None,
-                  model_replacement: str | None = None) -> tuple[list[str], list[bytes], str]:
+                  model_replacement: str | None = None, backend: str = "CPU") -> tuple[list[str], list[bytes], str]:
         """Runs `calls` on one context; returns each call's line and image, and the log."""
         output = Path(self.directory.name) / "image"
         for n in range(len(calls)):
             Path(f"{output}.{n}").unlink(missing_ok=True)
-        command = [str(self.probe), str(model or self.model), "CPU", mode, calls, str(output),
+        command = [str(self.probe), str(model or self.model), backend, mode, calls, str(output),
                    *(f"high:{self.loras[name[5:]]}" if name.startswith("high:") else str(self.loras[name])
                      for name in loras)]
         env = dict(os.environ)
@@ -152,6 +269,63 @@ class LoraRequiredRuntimeTest(unittest.TestCase):
     def assert_refused(self, line: str, n: int, lora: str, what: str, log: str) -> None:
         self.assertTrue(line.startswith(f"call {n} failed: "), f"{what}:\n{log[-4000:]}")
         self.assertIn(f"required LoRA '{self.loras[lora]}'", line, what)
+
+    def test_active_unsupported_weights_refuse_and_preserve_the_context(self) -> None:
+        backend = os.environ.get("SD_LORA_TEST_BACKEND", "CPU")
+        for mode in MODES:
+            for lora, dtype in self.integer_loras.items():
+                for call in ("p", "r"):
+                    with self.subTest(mode=mode, lora=lora, call=call, backend=backend):
+                        (first, refusal, last), images, log = self.run_calls(
+                            mode, "n" + call + "n", lora, backend=backend)
+                        self.assert_ok(first, 0, lora, log)
+                        self.assert_ok(last, 2, lora, log)
+                        self.assertTrue(refusal.startswith("call 1 failed: "), refusal)
+                        self.assertIn(
+                            f"LoRA '{os.path.realpath(self.loras[lora])}' has unsupported tensor type '{dtype}'",
+                            refusal)
+                        if call == "r":
+                            self.assert_refused(refusal, 1, lora, lora, log)
+                        self.assertEqual(b"", images[1])
+                        self.assertEqual(images[0], images[2])
+
+    def test_unused_integer_weights_keep_the_same_image(self) -> None:
+        backend = os.environ.get("SD_LORA_TEST_BACKEND", "CPU")
+        for mode in MODES:
+            with self.subTest(mode=mode, backend=backend):
+                (reference,), expected, log = self.run_calls(mode, "p", "linear", backend=backend)
+                self.assert_ok(reference, 0, mode, log)
+                (line,), actual, log = self.run_calls(mode, "p", "ignored-integer", backend=backend)
+                self.assert_ok(line, 0, mode, log)
+                self.assertEqual(expected, actual)
+
+    def test_plain_i8_diffusion_weight_still_generates(self) -> None:
+        backend = os.environ.get("SD_LORA_TEST_BACKEND", "CPU")
+        (first, second), images, log = self.run_calls(
+            "forward", "nn", "linear", model=self.models["plain-i8"], backend=backend)
+        self.assert_ok(first, 0, backend, log)
+        self.assert_ok(second, 1, backend, log)
+        self.assertEqual(images[0], images[1])
+        (reference,), expected, log = self.run_calls("forward", "n", "linear", backend=backend)
+        self.assert_ok(reference, 0, backend, log)
+        self.assertNotEqual(expected[0], images[0])
+
+    def test_other_weight_types_and_integer_scales_keep_working(self) -> None:
+        backend = os.environ.get("SD_LORA_TEST_BACKEND", "CPU")
+        for mode in MODES:
+            for lora in ("safetensors-f32", "safetensors-bf16", "safetensors-f64", "integer-scalars"):
+                with self.subTest(mode=mode, lora=lora, backend=backend):
+                    (plain, applied), images, log = self.run_calls(mode, "nr", lora, backend=backend)
+                    self.assert_ok(plain, 0, lora, log)
+                    self.assert_ok(applied, 1, lora, log)
+                    self.assertNotEqual(images[0], images[1])
+                    if lora == "integer-scalars":
+                        (line,), reference, log = self.run_calls(mode, "r", "float-scalars", backend=backend)
+                        self.assert_ok(line, 0, lora, log)
+                        self.assertEqual(reference[0], images[1])
+        (line,), _, log = self.run_calls("forward", "r", "gguf-q8_0", backend=backend)
+        self.assert_ok(line, 0, "Q8_0 LoRA", log)
+        self.assertIn("LoRA tensors have been applied", log)
 
     def test_a_lora_that_applies_passes(self) -> None:
         for mode in MODES:

@@ -158,6 +158,7 @@ sd_native_carry_patch(ctx_run_program_v1.patch src/api/generation_program.cpp
 sd_native_carry_patch(eval_callback_before_alloc.patch src/core/compute_workspace.cpp src/core/execution_engine.cpp)
 sd_native_carry_patch(flash_attention_split.patch src/core/compute_workspace.cpp src/core/compute_workspace.h
     src/core/ggml_extend.cpp src/core/ggml_runner.cpp)
+sd_native_carry_patch(adapter_weight_types.patch src/core/ggml_runner.cpp)
 sd_native_carry_patch(weight_cleanup_device_lost.patch
     src/weights/weight_transfer.cpp src/weights/prefetch_job.cpp)
 sd_native_carry_patch(residency_cleanup_device_lost.patch src/weights/residency.cpp)
@@ -309,7 +310,7 @@ endif()
 
 # Probes of the runtime's compiled internals, built by their tests.
 find_package(Threads)
-foreach(probe graph_eval_callback_test flash_attention_split_test weight_cleanup_test)
+foreach(probe graph_eval_callback_test flash_attention_split_test weight_cleanup_test adapter_weight_types_test)
     add_executable(sd_${probe} EXCLUDE_FROM_ALL tests/native/${probe}.cpp $<TARGET_OBJECTS:stable-diffusion>)
     target_include_directories(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,INCLUDE_DIRECTORIES>")
     target_compile_definitions(sd_${probe} PRIVATE "$<TARGET_PROPERTY:stable-diffusion,COMPILE_DEFINITIONS>")
