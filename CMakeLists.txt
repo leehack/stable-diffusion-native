@@ -158,6 +158,7 @@ sd_native_carry_patch(ctx_run_program_v1.patch src/api/generation_program.cpp
 sd_native_carry_patch(eval_callback_before_alloc.patch src/core/compute_workspace.cpp src/core/execution_engine.cpp)
 sd_native_carry_patch(flash_attention_split.patch src/core/compute_workspace.cpp src/core/compute_workspace.h
     src/core/ggml_extend.cpp src/core/ggml_runner.cpp)
+sd_native_carry_patch(adapter_weight_types.patch src/core/ggml_runner.cpp)
 sd_native_carry_patch(weight_cleanup_device_lost.patch
     src/weights/weight_transfer.cpp src/weights/prefetch_job.cpp)
 sd_native_carry_patch(residency_cleanup_device_lost.patch src/weights/residency.cpp)

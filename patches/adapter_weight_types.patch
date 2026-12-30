@@ -1,0 +1,64 @@
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+index 3c2ebdd..3aefe89 100644
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -8,9 +8,49 @@
+ #include "core/ggml_tensor_utils.h"
+ #include "core/util.h"
+ #include "sd_dart_internal.h"
++#include "weights/residency.h"
++
++void sd_dart_note_lora_refusal(const std::string& path, const char* reason);
+ 
+ using namespace sd;
+ 
++// ggml ends the process on a LoRA or ControlNet weight of a type it can neither
++// multiply nor convert. Only weights the graph reads are checked: files may hold
++// such tensors that no computation uses. ControlNet runs I8 weights.
++static bool check_adapter_weight_types(DeviceResidencyManager* manager, ggml_cgraph* graph) {
++    if (manager == nullptr) {
++        return true;
++    }
++    const auto& weights = manager->residency();
++    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
++        for (ggml_tensor* source : ggml_graph_node(graph, i)->src) {
++            if (source == nullptr || source->type == GGML_TYPE_F32 ||
++                ggml_get_type_traits(source->type)->to_float != nullptr) {
++                continue;
++            }
++            const auto found = weights.store().tensor_index().find(weights.resolve_param_tensor(source));
++            if (found == weights.store().tensor_index().end()) {
++                continue;
++            }
++            const auto& weight = *found->second;
++            const bool lora    = weight.component == ModelComponent::LoRA;
++            if (!lora && (weight.component != ModelComponent::ControlNet || source->type == GGML_TYPE_I8)) {
++                continue;
++            }
++            const auto file = weight.source_file != 0 || weight.sources.empty() ? weight.source_file : weight.sources.front().file_id;
++            const auto path = weight.resource->loader_for(weight.source_file).file_path(file);
++            const bool i64  = !weight.sources.empty() && weight.sources.front().is_i64;
++            LOG_ERROR("%s '%s' has unsupported tensor type '%s' (%s)", model_component_name(weight.component),
++                      path.c_str(), i64 ? "i64" : ggml_type_name(source->type), weight.name.c_str());
++            if (lora) {
++                sd_dart_note_lora_refusal(path, "has a weight of an unsupported type");
++            }
++            return false;
++        }
++    }
++    return true;
++}
++
+ void GGMLRunner::alloc_params_ctx() {
+     ggml_init_params params;
+     params.mem_size   = static_cast<size_t>(MAX_PARAMS_TENSOR_NUM * ggml_tensor_overhead());
+@@ -365,6 +405,9 @@ std::optional<sd::Tensor<float>> GGMLRunner::compute(get_graph_cb_t get_graph,
+         if (!prepare_compute_graph(get_graph, &graph)) {
+             return std::nullopt;
+         }
++        if (!check_adapter_weight_types(residency_manager.lock().get(), graph)) {
++            return std::nullopt;
++        }
+         params_tensor_set_dirty_ = true;
+         rebuild_params_tensor_set();
+         sd::ComputeTask task;
