@@ -28,6 +28,8 @@ thread_local const SdDartCheckedLoads* checked_loads = nullptr;
 
 struct FileIdentity {
     ModelLoader::FileStamp stamp;
+    // Unset where the file system has no file IDs, as on some Windows network drives.
+    bool has_id = false;
     uint64_t device = 0;
     uint64_t inode = 0;
 };
@@ -40,16 +42,17 @@ bool file_identity(const std::string& path, FileIdentity& identity, bool allow_m
     const HANDLE handle = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                       nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) return false;
+    if (handle == INVALID_HANDLE_VALUE) return true;
     BY_HANDLE_FILE_INFORMATION info{};
-    const auto ok = GetFileInformationByHandle(handle, &info);
+    identity.has_id = GetFileInformationByHandle(handle, &info) != 0;
     CloseHandle(handle);
-    if (!ok) return false;
+    if (!identity.has_id) return true;
     identity.device = info.dwVolumeSerialNumber;
     identity.inode = (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow;
 #else
     struct stat info {};
     if (stat(path.c_str(), &info) != 0) return false;
+    identity.has_id = true;
     identity.device = info.st_dev;
     identity.inode = info.st_ino;
 #endif
@@ -58,7 +61,8 @@ bool file_identity(const std::string& path, FileIdentity& identity, bool allow_m
 
 bool unchanged(const FileIdentity& before, const FileIdentity& after) {
     return before.stamp.exists == after.stamp.exists && before.stamp.size == after.stamp.size &&
-           before.stamp.modified == after.stamp.modified && before.device == after.device && before.inode == after.inode;
+           before.stamp.modified == after.stamp.modified &&
+           (!before.has_id || !after.has_id || (before.device == after.device && before.inode == after.inode));
 }
 
 bool read_header(const std::string& path, ModelComponent component, SDVersion family, ModelLoader& loader) {
@@ -201,6 +205,9 @@ std::string check_plus_vision_shapes(const String2TensorStorage& tensors, bool m
     constexpr auto width = kClipHiddenWidth;
     constexpr int64_t intermediate = 5120;
 
+    const std::string projection = std::string(kVisionEncoder) + "visual_projection.weight";
+    if (!has_shape(tensors, projection, {width, kClipProjectionWidth}))
+        return "vision encoder tensor '" + projection + "' is missing or has the wrong shape for ViT-H/14";
     if (auto reason = check("embeddings.patch_embedding.weight", {14, 14, 3, width}); !reason.empty()) return reason;
     if (auto reason = check("embeddings.class_embedding", {width}); !reason.empty()) return reason;
     if (auto reason = check("embeddings.position_embedding.weight", {width, 257}); !reason.empty()) return reason;
@@ -272,7 +279,7 @@ std::string check_file(const std::string& path, ModelComponent component, SDVers
         if (!file_identity(dependency.path, identity, true) ||
             identity.stamp.exists != dependency.exists || identity.stamp.modified != dependency.modified ||
             identity.stamp.size != dependency.size)
-            return replaced;
+            return checked_loads->load_refusal = replaced;
         sources.push_back(std::move(identity));
     }
     auto recheck = [sources = std::move(sources), replaced]() -> std::string {
@@ -284,7 +291,7 @@ std::string check_file(const std::string& path, ModelComponent component, SDVers
     };
     const auto changed = recheck();
     if (changed.empty()) checked_loads->recheck_files.push_back(std::move(recheck));
-    return changed;
+    return checked_loads->load_refusal = changed;
 }
 
 }  // namespace

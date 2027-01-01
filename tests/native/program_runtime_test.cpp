@@ -580,23 +580,25 @@ void ip_adapter(char** argv, int argc, int32_t program, bool parity_only) {
         return path;
     };
     // The third run replaces the adapter the second one left loaded, after the
-    // program has taken it from the cache.
-    for (int run_index = 0; run_index < 4; ++run_index) {
+    // program has taken it from the cache. The last one replaces a loaded
+    // adapter while the check before the program reads it.
+    for (int run_index = 0; run_index < 5; ++run_index) {
         const int file = run_index == 1;
         const auto vision = written("swapped-vision.safetensors", argv[3]);
         const auto adapter = written("swapped-adapter.safetensors", argv[4]);
-        const bool same_header = run_index == 3;
+        const bool same_header = run_index >= 3;
         const auto replacement = written("replacement.safetensors", same_header ? argv[4] : argv[9 + file], same_header);
         if (same_header)
             std::filesystem::last_write_time(replacement, std::filesystem::last_write_time(adapter));
         auto inputs = adapted(adapter.c_str(), 0, 0.8);
         find(inputs, "ip_vision_path").string = vision.c_str();
-        if (run_index == 2)
+        if (run_index == 2 || run_index == 4)
             CHECK(run(context, program, inputs) == SD_STATUS_OK);
         // The vision encoder is swapped once the program starts, and the
         // adapter when the vision encoder is read a second time, for its load.
         Swap swap = file ? Swap{"Executing DGL program", replacement, vision, 1}
                          : Swap{run_index == 0 ? "parse '" + vision + "'" :
+                                run_index == 4 ? "parse '" + adapter + "'" :
                                 same_header ? "Executing DGL program" : "encode_vision completed",
                                 replacement, adapter, run_index == 0 ? 2 : 1};
         sd_set_log_callback(swap_file, &swap, false);
@@ -604,7 +606,7 @@ void ip_adapter(char** argv, int argc, int32_t program, bool parity_only) {
         std::printf("replaced file status %d\n", status);
         CHECK(status == SD_STATUS_LOAD_FAILED);
         CHECK(swap.seen >= swap.when);
-        if (run_index == 2) CHECK(swap.released);
+        if (run_index == 2 || run_index == 4) CHECK(swap.released);
         sd_set_log_callback(nullptr, nullptr, false);
         CHECK(std::strstr(sd_get_last_error(), "file changed during the program run"));
         std::printf("refused a replaced file: %s\n", sd_get_last_error());

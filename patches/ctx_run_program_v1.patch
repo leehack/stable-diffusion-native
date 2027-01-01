@@ -9,7 +9,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
  #include "sd_dart_internal.h"
  
  #include <algorithm>
-@@ -254,8 +255,136 @@
+@@ -254,8 +255,137 @@
          program.source += "}\n";
          request.execute_program(program);
          control_net = load_control_net;
@@ -94,8 +94,17 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        if (settings.embedding_count)
 +            throw dgl::Error(SD_STATUS_UNSUPPORTED, "programs do not apply context embeddings");
 +        const SdDartCheckedLoads checked_loads(spec.ip_adapter_plus);
++        DartResourceRelease release{context.execution, context.execution.resource_epoch};
++        const auto require_stable_weights = [&] {
++            if (const auto refusal = checked_loads.refusal(); !refusal.empty()) {
++                // A replacement may already have populated a runner in the cache.
++                release.discard = true;
++                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
++            }
++        };
 +        if (spec.check_files) {
 +            const auto refusal = spec.check_files(spec, definition.version);
++            require_stable_weights();
 +            if (!refusal.empty())
 +                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
 +        }
@@ -108,14 +117,6 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        auto program = dart_program(settings, definition, spec);
 +        for (const auto& [name, tensor] : spec.tensors)
 +            bind_tensor(program, name, tensor);
-+        DartResourceRelease release{context.execution, context.execution.resource_epoch};
-+        const auto require_stable_weights = [&] {
-+            if (const auto refusal = checked_loads.refusal(); !refusal.empty()) {
-+                // A replacement may already have populated a runner in the cache.
-+                release.discard = true;
-+                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
-+            }
-+        };
 +        auto value  = [&] {
 +            try {
 +                return request.execute_program(program);
@@ -146,7 +147,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
          auto& model            = context.model;
          const auto& definition = model.definition(context);
-@@ -439,3 +568,17 @@
+@@ -439,3 +569,17 @@
          return SD_STATUS_OK;
      }, SD_STATUS_LOAD_FAILED);
  }

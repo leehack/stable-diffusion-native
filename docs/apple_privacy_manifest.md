@@ -31,6 +31,7 @@ The `stat`/`fstat` call sites are the same in all five images:
 | Caller | API | Use |
 | --- | --- | --- |
 | `file_exists`, `is_directory` (`src/core/util.cpp`) | `stat` | File type of a model path. `ModelLoader::parse_file` calls them for every model and component path the app passes through the C API, such as those set on the `sd_ctx_opt_t` passed to `sd_dart_ctx_create_v2`. |
+| `file_identity` (`src/sd_dart_program_files.cpp`) | `stat` | File ID of each adapter and vision encoder file of an IP-Adapter program, to notice a replacement during the run. |
 | `MmapWrapper::create` (`src/core/util.cpp`) | `fstat` | Size of a model file before `ModelLoader::process_model_files` memory-maps it (`enable_mmap`). |
 | `zip_create`, `zip_entry_fwrite`, `mz_zip_writer_add_file`, `mz_zip_add_mem_to_archive_file_in_place_v2` (vendored zip/miniz) | `stat` | Zip writing. stable-diffusion.cpp only opens zips for reading, so nothing calls these. |
 

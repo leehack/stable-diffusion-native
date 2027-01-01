@@ -181,7 +181,8 @@ def plus_vision_tensors():
         for name, shape in (("fc1", (5120, 1280)), ("fc2", (1280, 5120))):
             shapes[f"encoder.layers.{layer}.mlp.{name}.weight"] = shape
             shapes[f"encoder.layers.{layer}.mlp.{name}.bias"] = (shape[0],)
-    return {prefix + k: ("F16", v) for k, v in shapes.items()}
+    return {"visual_projection.weight": ("F16", (1024, 1280)),
+            **{prefix + k: ("F16", v) for k, v in shapes.items()}}
 
 
 def plus_file_cases(directory):
@@ -228,6 +229,7 @@ def plus_file_cases(directory):
     key = "vision_model.encoder.layers.30.self_attn.k_proj.weight"
     for name, shapes in (
         ("short", {k: v for k, v in good_vision.items() if ".layers.30." not in k}),
+        ("no-projection", {k: v for k, v in good_vision.items() if k != "visual_projection.weight"}),
         ("width", {**good_vision, key: ("F16", (1280, 1024))}),
         ("integer", {**good_vision, key: ("I32", (1280, 1280))}),
     ):
