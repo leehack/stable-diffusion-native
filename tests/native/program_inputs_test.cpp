@@ -51,7 +51,12 @@ sd_status_t sd_dart_exit_run_program(sd_ctx_t*, const SdDartProgram& program, sd
     bound_pixels = bound->data;
     return SD_STATUS_OK;
 }
-sd_status_t sd_dart_program_compile_impl(const SdDartProgram&) { return SD_STATUS_OK; }
+sd_status_t sd_dart_program_compile_impl(const SdDartProgram& program) {
+    CHECK(std::string(program.body).find("pooled = false, clip_skip = 2)") != std::string::npos);
+    CHECK(std::string(program.body).find("pooled = false, clip_skip = 2, zero_input = true)") != std::string::npos);
+    CHECK(std::string(program.body).find("zeros_like(ip_embedding)") == std::string::npos);
+    return SD_STATUS_OK;
+}
 std::string sd_dart_check_ip_adapter_files(const SdDartProgram&, int) { return ""; }
 SdDartStaticsCall::SdDartStaticsCall() : counted_(false) {}
 SdDartStaticsCall::~SdDartStaticsCall() {}
@@ -97,6 +102,10 @@ void run(int64_t width, int64_t height, int64_t expected_width, int64_t expected
 }  // namespace
 
 int main() {
+    static_assert(SD_DART_PROGRAM_PLAIN_TXT2IMG == 0);
+    static_assert(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG == 1);
+    static_assert(SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG == 2);
+    CHECK(sd_dart_program_status_v1(SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG) == SD_STATUS_OK);
     run(64, 64, 64, 64);
     run(256, 64, 256, 64);
     run(64, 256, 64, 256);

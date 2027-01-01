@@ -1,10 +1,12 @@
 """Runs the owner image programs against the built runtime and a synthetic model."""
 
 import array
+import hashlib
 import json
 import math
 import os
 import random
+import re
 import struct
 import platform
 import subprocess
@@ -22,6 +24,20 @@ SOURCE = REPO_ROOT / "tests/native/program_runtime_test.cpp"
 # _STEPS (4) set the run, and SD_IP_ADAPTER_OUTPUT_DIR (a temporary directory)
 # keeps its images.
 MODEL_DIR = os.environ.get("SD_IP_ADAPTER_MODEL_DIR", "")
+SD_CLI = os.environ.get("SD_IP_ADAPTER_SD_CLI", "")
+STOCK_PLUS = (build.UPSTREAM_DIR / "dgl-templates/ip_adapter/ip-adapter-plus-sd1-5.dgl")
+PLUS_REFERENCE = REPO_ROOT / "tests/fixtures/ip_adapter/plus-sd15.dgl"
+STOCK_SHA256 = "0017eb2958866165de25c0326c1261243703a50b7c34fc2e8f7b18bdb7739a9f"
+
+
+class PlusReferenceTest(unittest.TestCase):
+    def test_reference_only_selects_penultimate_hidden_states(self):
+        source = STOCK_PLUS.read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(source).hexdigest(), STOCK_SHA256)
+        fixed = source.replace(b"encode_vision(vision, reference)", b"encode_vision(vision, reference, clip_skip = 2)")
+        fixed = fixed.replace(b"encode_vision(vision, reference, zero_input",
+                              b"encode_vision(vision, reference, clip_skip = 2, zero_input")
+        self.assertEqual(PLUS_REFERENCE.read_bytes().replace(b"\r\n", b"\n"), fixed)
 
 
 # Ranges that keep the synthetic model's images away from all black or white.
@@ -30,20 +46,32 @@ DECODER_SCALE = (-0.05, 0.05)
 WIDTHS = {"F32": 4, "F16": 2, "BF16": 2, "I32": 4, "I64": 8}
 
 
-def write_tensors(path, tensors):
+def write_tensors(path, tensors, *, sparse=False):
     """Zero-filled tensors given as name: shape, or name: (dtype, shape)."""
-    header, blobs = {}, {}
+    header, blobs, offset = {}, {}, 0
     for name, value in tensors.items():
         dtype, shape = value if isinstance(value[0], str) else ("F32", value)
         header[name] = {"dtype": dtype, "shape": shape}
-        blobs[name] = bytes(WIDTHS[dtype] * math.prod(shape))
-    write_fixture_safetensors(path, header, blobs)
+        size = WIDTHS[dtype] * math.prod(shape)
+        if sparse:
+            header[name]["data_offsets"] = [offset, offset + size]
+            offset += size
+        else:
+            blobs[name] = bytes(size)
+    if sparse:
+        payload = json.dumps(header).encode()
+        payload += b" " * (-len(payload) % 8)
+        with path.open("wb") as stream:
+            stream.write(struct.pack("<Q", len(payload)) + payload)
+            stream.truncate(stream.tell() + offset)
+    else:
+        write_fixture_safetensors(path, header, blobs)
 
 
 def adapter_tensors(dtype="F32"):
-    shapes = {"image_proj.proj.weight": (12, 1024), "image_proj.proj.bias": (12,),
-              "image_proj.norm.weight": (3,), "image_proj.norm.bias": (3,),
-              "ip_adapter.1.to_k_ip.weight": (8, 3), "ip_adapter.1.to_v_ip.weight": (8, 3)}
+    shapes = {"image_proj.proj.weight": (3072, 1024), "image_proj.proj.bias": (3072,),
+              "image_proj.norm.weight": (768,), "image_proj.norm.bias": (768,),
+              "ip_adapter.1.to_k_ip.weight": (320, 768), "ip_adapter.1.to_v_ip.weight": (320, 768)}
     return {name: (dtype, shape) for name, shape in shapes.items()}
 
 
@@ -66,17 +94,19 @@ def bad_adapters(directory):
         "zero-width": ({"image_proj.norm.weight": (0,), "image_proj.norm.bias": (0,)}, projection),
         "wrong-embedding": ({"image_proj.proj.weight": (12, 4)}, projection),
         "wrong-bias": ({"image_proj.proj.bias": (9,)}, projection),
-        "flat-projection": ({"image_proj.proj.weight": (12,)}, "no classic image projection"),
-        "uneven-attention": ({"ip_adapter.1.to_v_ip.weight": (9, 3)}, attention),
-        "wrong-attention-width": ({"ip_adapter.1.to_k_ip.weight": (8, 4)}, attention),
-        "integer-key": ({"ip_adapter.1.to_k_ip.weight": ("I32", (8, 3))}, float_only),
-        "long-value": ({"ip_adapter.1.to_v_ip.weight": ("I64", (8, 3))}, float_only),
-        "integer-projection": ({"image_proj.proj.weight": ("I32", (12, 1024))}, float_only),
-        "long-projection": ({"image_proj.proj.weight": ("I64", (12, 1024))}, float_only),
+        "flat-projection": ({"image_proj.proj.weight": (3072,)}, "no classic image projection"),
+        "uneven-attention": ({"ip_adapter.1.to_v_ip.weight": (640, 768)}, attention),
+        "wrong-unet-width": ({"ip_adapter.1.to_k_ip.weight": (640, 768),
+                              "ip_adapter.1.to_v_ip.weight": (640, 768)}, attention),
+        "wrong-attention-width": ({"ip_adapter.1.to_k_ip.weight": (320, 769)}, attention),
+        "integer-key": ({"ip_adapter.1.to_k_ip.weight": ("I32", (320, 768))}, float_only),
+        "long-value": ({"ip_adapter.1.to_v_ip.weight": ("I64", (320, 768))}, float_only),
+        "integer-projection": ({"image_proj.proj.weight": ("I32", (3072, 1024))}, float_only),
+        "long-projection": ({"image_proj.proj.weight": ("I64", (3072, 1024))}, float_only),
     }
     cases = [(name, {**good, **changes}, reason) for name, (changes, reason) in layouts.items()]
     cases.append(("faceid", {**{k: v for k, v in good.items() if "proj.weight" not in k},
-                             "image_proj.proj.0.weight": (12, 1024)}, "no classic image projection"))
+                             "image_proj.proj.0.weight": (3072, 1024)}, "no classic image projection"))
     cases.append(("no-attention", {k: v for k, v in good.items() if "_ip" not in k}, "no attention weights"))
     result = []
     for name, tensors, reason in cases:
@@ -108,6 +138,102 @@ def file_cases(directory):
     cases.append((adapter, path, "vision encoder tensor"))
     cases.append((directory / "absent.safetensors", vision, "cannot read the IP-Adapter file"))
     cases.append((adapter, directory / "absent.safetensors", "cannot read the vision encoder file"))
+    return cases
+
+
+def plus_adapter_tensors(dim=64):
+    return {
+        "image_proj.latents": (1, 16, dim),
+        "image_proj.proj_in.weight": (dim, 1280),
+        "image_proj.proj_in.bias": (dim,),
+        "image_proj.proj_out.weight": (768, dim),
+        "image_proj.proj_out.bias": (768,),
+        "image_proj.norm_out.weight": (768,),
+        "image_proj.norm_out.bias": (768,),
+        **{"image_proj.layers.0." + name: shape for name, shape in {
+            "0.norm1.weight": (dim,), "0.norm1.bias": (dim,),
+            "0.norm2.weight": (dim,), "0.norm2.bias": (dim,),
+            "0.to_q.weight": (dim, dim), "0.to_kv.weight": (2 * dim, dim),
+            "0.to_out.weight": (dim, dim), "1.0.weight": (dim,), "1.0.bias": (dim,),
+            "1.1.weight": (256, dim), "1.3.weight": (dim, 256),
+        }.items()},
+        "ip_adapter.1.to_k_ip.weight": (320, 768),
+        "ip_adapter.1.to_v_ip.weight": (320, 768),
+    }
+
+
+def plus_vision_tensors():
+    prefix = "vision_model."
+    shapes = {
+        "embeddings.patch_embedding.weight": (1280, 3, 14, 14),
+        "embeddings.class_embedding": (1280,),
+        "embeddings.position_embedding.weight": (257, 1280),
+        "pre_layernorm.weight": (1280,), "pre_layernorm.bias": (1280,),
+        "post_layernorm.weight": (1280,), "post_layernorm.bias": (1280,),
+    }
+    for layer in range(32):
+        for name in ("layer_norm1", "layer_norm2"):
+            for suffix in ("weight", "bias"):
+                shapes[f"encoder.layers.{layer}.{name}.{suffix}"] = (1280,)
+        for name in ("q_proj", "k_proj", "v_proj", "out_proj"):
+            shapes[f"encoder.layers.{layer}.self_attn.{name}.weight"] = (1280, 1280)
+            shapes[f"encoder.layers.{layer}.self_attn.{name}.bias"] = (1280,)
+        for name, shape in (("fc1", (5120, 1280)), ("fc2", (1280, 5120))):
+            shapes[f"encoder.layers.{layer}.mlp.{name}.weight"] = shape
+            shapes[f"encoder.layers.{layer}.mlp.{name}.bias"] = (shape[0],)
+    return {prefix + k: ("F16", v) for k, v in shapes.items()}
+
+
+def plus_file_cases(directory):
+    adapter = directory / "plus-adapter.safetensors"
+    vision = directory / "plus-vision.safetensors"
+    write_tensors(adapter, plus_adapter_tensors())
+    write_tensors(vision, plus_vision_tensors(), sparse=True)
+    cases = [(adapter, vision, "-")]
+
+    def bad_adapter(name, reason, shapes):
+        path = directory / f"plus-{name}.safetensors"
+        write_tensors(path, shapes)
+        cases.append((path, vision, reason))
+
+    good = plus_adapter_tensors()
+    bad_adapter("classic", "no Plus image projection", adapter_tensors())
+    bad_adapter("bad-head", "invalid latent dimensions", plus_adapter_tensors(dim=65))
+    bad_adapter("sdxl", "inconsistent shapes", {**good, "image_proj.proj_out.weight": (2048, 64)})
+    bad_adapter("vision-input", "inconsistent shapes", {**good, "image_proj.proj_in.weight": (64, 1024)})
+    bad_adapter("no-layers", "no resampler layers", {k: v for k, v in good.items() if ".layers." not in k})
+    bad_adapter("skipped-layer", "noncontiguous resampler layers",
+                {**good, "image_proj.layers.2.0.to_q.weight": (64, 64)})
+    bad_adapter("wrong-kv", "inconsistent shapes", {**good, "image_proj.layers.0.0.to_kv.weight": (64, 64)})
+    bad_adapter("integer", "not a floating-point tensor", {**good, "image_proj.latents": ("I32", (1, 16, 64))})
+    bad_adapter("orphan-value", "inconsistent shapes", {**good, "ip_adapter.3.to_v_ip.weight": (320, 768)})
+    bad_adapter("wrong-kv-width", "inconsistent shapes", {
+        **good, "ip_adapter.1.to_k_ip.weight": (640, 768), "ip_adapter.1.to_v_ip.weight": (640, 768)})
+    for name, payload in (("malformed", b"\x05\x00\x00\x00\x00\x00\x00\x00{...."),
+                          ("truncated", adapter.read_bytes()[:-1])):
+        path = directory / f"plus-{name}.safetensors"
+        path.write_bytes(payload)
+        cases.append((path, vision, "cannot read the IP-Adapter file"))
+
+    for name, header in (
+        ("missing-offsets", {"image_proj.latents.comfy_quant": {"dtype": "U8", "shape": [16]}}),
+        ("fractional-shape", {"image_proj.latents": {"dtype": "F16", "shape": [0.5], "data_offsets": [0, 0]}}),
+    ):
+        path = directory / f"plus-{name}.safetensors"
+        payload = json.dumps(header).encode()
+        path.write_bytes(struct.pack("<Q", len(payload)) + payload)
+        cases.append((path, vision, "cannot read the IP-Adapter file"))
+
+    good_vision = plus_vision_tensors()
+    key = "vision_model.encoder.layers.30.self_attn.k_proj.weight"
+    for name, shapes in (
+        ("short", {k: v for k, v in good_vision.items() if ".layers.30." not in k}),
+        ("width", {**good_vision, key: ("F16", (1280, 1024))}),
+        ("integer", {**good_vision, key: ("I32", (1280, 1280))}),
+    ):
+        path = directory / f"plus-vision-{name}.safetensors"
+        write_tensors(path, shapes, sparse=True)
+        cases.append((adapter, path, "vision encoder tensor"))
     return cases
 
 
@@ -180,12 +306,75 @@ class ProgramRuntimeTest(unittest.TestCase):
             str(self.binary.parent / "integer-key.safetensors"), str(self.binary.parent / "vision-key-I32.safetensors"),
             *(str(path) for path, _ in bad_adapters(self.binary.parent)), timeout=3600), flush=True)
 
+    @unittest.skipUnless(MODEL_DIR and SD_CLI, "set SD_IP_ADAPTER_MODEL_DIR and SD_IP_ADAPTER_SD_CLI")
+    def test_plus_matches_upstream_template(self):
+        models = Path(MODEL_DIR)
+        model, vision, adapter = [models / name for name in
+                                  ("sd15.safetensors", "clip-vit-h.safetensors", "ip-adapter-plus_sd15.safetensors")]
+        self.assertTrue(all(path.is_file() for path in (model, vision, adapter)))
+        file_cases(self.binary.parent)
+        cases = plus_file_cases(self.binary.parent)
+        cases_by_name = {path.name: path for path, _, _ in cases}
+        invalid_adapter = cases_by_name["plus-integer.safetensors"]
+        invalid_vision = self.binary.parent / "vision-key-I32.safetensors"
+        backend = os.environ.get("SD_IP_ADAPTER_BACKEND", "cpu")
+        size, steps = os.environ.get("SD_IP_ADAPTER_SIZE", "256"), os.environ.get("SD_IP_ADAPTER_STEPS", "4")
+        output = Path(os.environ.get("SD_IP_ADAPTER_OUTPUT_DIR") or self.binary.parent)
+        print(self.run_binary(
+            "ip-adapter-plus-parity" if backend == "cpu" else "ip-adapter-plus",
+            str(model), str(vision), str(adapter), backend, size, steps, str(output),
+            str(invalid_adapter), str(invalid_vision), str(models / "ip-adapter_sd15.safetensors"),
+            timeout=3600), flush=True)
+
+        self.compare_plus_with_cli(model, vision, adapter, backend, size, steps, output)
+
+    def compare_plus_with_cli(self, model, vision, adapter, backend, size, steps, output):
+        # The DGL CLI does not forward --backend to its model loaders. Hide
+        # Metal devices from the CPU run so the template stays byte-identical.
+        env = dict(os.environ)
+        env["GGML_METAL_DEVICES"] = "0" if backend == "cpu" else "1"
+        owner = (output / "orange.ppm").read_bytes().split(b"\n", 3)[3]
+        for name, template in (("reference", PLUS_REFERENCE), ("stock", STOCK_PLUS)):
+            image = output / f"{name}.png"
+            raw = output / f"{name}.rgb"
+            overrides = {"weights": model, "vision_encoder_path": vision, "ip_adapter_path": adapter,
+                         "input_path": output / "reference.ppm", "output_path": image, "prompt": "a lighthouse",
+                         "negative_prompt": "", "seed": 7, "width": size, "height": size, "steps": steps,
+                         "cfg_scale": 7.0, "method": "euler", "scheduler": "discrete"}
+            command = [SD_CLI, "-M", "dgl", "--script", str(template), "--threads", "2", "-v"]
+            for key, value in overrides.items():
+                command += ["--dgl-arg", f"{key}={value}"]
+            with (output / f"{name}.log").open("w") as log:
+                result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=1200)
+            log = (output / f"{name}.log").read_text(errors="replace")
+            self.assertEqual(result.returncode, 0, log)
+            expected_device = "CPU" if backend == "cpu" else backend
+            self.assertRegex(log, rf"unet compute buffer size:[^\n]* on {re.escape(expected_device)} \(")
+            self.run_binary("rgb", str(image), str(raw), size)
+            pixels = raw.read_bytes()
+            self.assertEqual(len(pixels), len(owner))
+            if name == "reference":
+                self.assertTrue(pixels == owner, f"owner RGB {hashlib.sha256(owner).hexdigest()} differs from "
+                                                   f"CLI RGB {hashlib.sha256(pixels).hexdigest()}")
+            else:
+                differences = [abs(a - b) for a, b in zip(pixels, owner)]
+                print(f"stock template: {sum(d != 0 for d in differences)}/{len(differences)} changed channels, "
+                      f"mean delta {sum(differences) / len(differences):.4f}, max delta {max(differences)}")
+                self.assertNotEqual(pixels, owner)
+            print(f"{backend} {name} RGB SHA-256: {hashlib.sha256(pixels).hexdigest()}", flush=True)
+
     def test_every_program_compiles(self):
         self.run_binary("status")
 
     def test_programs_keep_the_guarantees_of_a_generation(self):
         adapter, vision, _ = file_cases(self.binary.parent)[0]
         self.run_binary("run", str(self.model), "cpu", str(adapter), str(vision))
+
+    def test_plus_model_files_are_checked_before_they_load(self):
+        cases = plus_file_cases(self.binary.parent)
+        self.run_binary("plus-files", str(self.model), "cpu", *(str(value) for case in cases for value in case))
+        adapter, vision, _ = cases[0]
+        self.run_binary("files", str(self.model), "cpu", str(adapter), str(vision), "no classic image projection")
 
     def test_model_files_are_checked_before_they_load(self):
         arguments = [str(value) for case in file_cases(self.binary.parent) for value in case]

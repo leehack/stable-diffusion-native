@@ -154,7 +154,7 @@ sd_native_carry_patch(lora_required_v2.patch src/api/generation.cpp src/api/gene
     src/model/adapter/lora.hpp src/model/adapter/lora_merge.cpp)
 sd_native_carry_patch(lora_variant_cache_bound.patch src/api/api.cpp src/api/generation.cpp src/api/generation.h)
 sd_native_carry_patch(ctx_run_program_v1.patch src/api/generation_program.cpp
-    src/dgl/models/ip_adapter.cpp src/dgl/models/vision_encoder.cpp)
+    src/dgl/models/ip_adapter.cpp src/dgl/models/vision_encoder.cpp src/model_io/safetensors_io.cpp)
 sd_native_carry_patch(eval_callback_before_alloc.patch src/core/compute_workspace.cpp src/core/execution_engine.cpp)
 sd_native_carry_patch(flash_attention_split.patch src/core/compute_workspace.cpp src/core/compute_workspace.h
     src/core/ggml_extend.cpp src/core/ggml_runner.cpp)

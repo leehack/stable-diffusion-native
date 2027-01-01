@@ -187,12 +187,28 @@ int generate(sd_ctx_t* context, int steps, bool guarded = true) {
 }
 
 // As generate(), through the plain owner program.
-void run_program(sd_ctx_t* context, int steps) {
+void run_program(sd_ctx_t* context, int steps, int32_t program) {
     const sd_progress_options_t progress{};
     image_test::require(sd_ctx_set_progress_callback(context, collect_progress, nullptr, &progress));
-    const auto inputs = image_test::program_inputs(image_size, steps);
+    auto inputs = image_test::program_inputs(image_size, steps);
+    std::unique_ptr<sd_tensor_t, decltype(&sd_tensor_free)> reference(nullptr, sd_tensor_free);
+    const sd_tensor_t* image = nullptr;
+    if (program == SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG) {
+        const char* vision = std::getenv("SD_IP_ADAPTER_EXIT_VISION");
+        const char* adapter = std::getenv("SD_IP_ADAPTER_EXIT_ADAPTER");
+        CHECK(vision && adapter);
+        const int64_t shape[]{3, 8, 8};
+        const uint8_t pixels[3 * 8 * 8]{};
+        reference.reset(sd_tensor_create(SD_TENSOR_U8, 3, shape, pixels, sizeof(pixels)));
+        CHECK(reference);
+        image = reference.get();
+        inputs.push_back({"ip_vision_path", SD_DART_PROGRAM_INPUT_STRING, vision, 0, 0, nullptr, 0});
+        inputs.push_back({"ip_adapter_path", SD_DART_PROGRAM_INPUT_STRING, adapter, 0, 0, nullptr, 0});
+        inputs.push_back({"ip_reference", SD_DART_PROGRAM_INPUT_TENSOR, nullptr, 0, 0, &image, 1});
+        inputs.push_back({"ip_strength", SD_DART_PROGRAM_INPUT_FLOAT, nullptr, 0, 0.8, nullptr, 0});
+    }
     sd_result_t* result = nullptr;
-    sd_dart_run_image_program_v1(context, SD_DART_PROGRAM_PLAIN_TXT2IMG, inputs.data(), inputs.size(), &result);
+    sd_dart_run_image_program_v1(context, program, inputs.data(), inputs.size(), &result);
     sd_result_free(result);
 }
 
@@ -487,8 +503,8 @@ std::atomic<int> steps_after_release{0};
 
 // A generation in flight when the process exits: teardown cancels it, waits
 // for it to end and then frees the context it ran on.
-int test_generate_wait(const char* model, const char* backend, bool program = false) {
-    static bool run_as_program = program;
+int test_generate_wait(const char* model, const char* backend, int32_t program = -1) {
+    static int32_t program_id = program;
     witness.failure.store([]() -> const char* {
         if (!released.load()) {
             return "teardown did not wait for the generation";
@@ -517,12 +533,12 @@ int test_generate_wait(const char* model, const char* backend, bool program = fa
         released.store(true);
     });
     std::thread([] {
-        if (run_as_program) {
-            run_program(context, 40);
+        if (program_id >= 0) {
+            run_program(context, 40, program_id);
         } else {
             generate(context, 40);
         }
-        std::fprintf(stderr, "a call in flight returned after teardown\n");
+        std::fprintf(stderr, "a call in flight returned after teardown: %s\n", sd_get_last_error());
         std::_Exit(1);
     }).detach();
     while (!held.load()) {
@@ -630,7 +646,7 @@ int test_load_wait(const char* model, const char* backend) {
     });
     std::thread([] {
         load(load_model, load_backend);
-        std::fprintf(stderr, "a call in flight returned after teardown\n");
+        std::fprintf(stderr, "a call in flight returned after teardown: %s\n", sd_get_last_error());
         std::_Exit(1);
     }).detach();
     while (!held.load()) {
@@ -1136,7 +1152,10 @@ int main(int argc, char** argv) {
             return test_generate_wait(model, backend);
         }
         if (scenario == "program-wait") {
-            return test_generate_wait(model, backend, true);
+            return test_generate_wait(model, backend, SD_DART_PROGRAM_PLAIN_TXT2IMG);
+        }
+        if (scenario == "ip-plus-wait") {
+            return test_generate_wait(model, backend, SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG);
         }
         if (scenario == "free-quit") {
             return test_free_quit(model, backend);

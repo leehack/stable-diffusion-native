@@ -305,3 +305,24 @@ kept outside the repository in
 `/opt/UnitySrc/personal/llama/llamadart-evidence/sdn-20/wp3/`, with the SE 3
 repair and final-candidate receipts in `wp4-r3/` and `wp4-r4/` beside it; the
 local Mac proofs are one directory above.
+
+## SD 1.5 IP-Adapter Plus template
+
+At `da52b0f2`, `ip-adapter-plus-sd1-5.dgl` omits `clip_skip`. The
+`encode_vision` default is `-2`, and `CLIPEncoder::forward` treats a
+nonpositive value as all 32 layers on ViT-H/14. The guide in
+`docs/models/ip_adapter.md` explicitly passes `clip_skip = 2`. This ends
+at layer index 30, and `pooled = false` returns that layer's output before
+the post-layer norm and visual projection, as required by Plus. The
+[parity fixture](../tests/fixtures/ip_adapter/README.md) pins the stock
+template and adds the explicit argument to both vision calls.
+
+With the pinned SD 1.5, ViT-H/14 and Plus weights, 256×256, Euler/discrete,
+four steps and seed 7, the guarded program matched the corrected `sd-cli`
+reference byte for byte on Apple M4 Max. Strength zero matched plain
+generation on each device.
+
+| Device | Matching RGB SHA-256 | Stock template changed RGB channels | Stock mean absolute channel delta |
+| --- | --- | ---: | ---: |
+| CPU | `34e1b29c86656021b89d182d1e94181b082bb620037d9c67631f63794f10f273` | 174,963 / 196,608 | 67.3613 |
+| Metal | `076e4f2c68419dc537be248affdd1f4faf2dca0b9e01e2664c632ed7cee5a652` | 175,857 / 196,608 | 66.9275 |

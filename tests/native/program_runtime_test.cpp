@@ -224,7 +224,7 @@ void check_context_settings(const char* model, const char* backend) {
 
 // The files are checked before the family, so a PixArt context shows whether
 // they were accepted.
-void check_files(char** argv, int argc) {
+void check_files(char** argv, int argc, int32_t program) {
     auto options = image_test::context_options(argv[2], argv[3], true);
     sd_ctx_t* context = nullptr;
     CHECK(sd_dart_ctx_create_v2(options.get(), &context) == SD_STATUS_OK);
@@ -237,8 +237,7 @@ void check_files(char** argv, int argc) {
         std::fflush(stdout);
         expect_refused(context, adapter_inputs(argv[i], argv[i + 1], &image),
                        accepted ? SD_STATUS_UNSUPPORTED : SD_STATUS_LOAD_FAILED,
-                       accepted ? "model family: pixart" : argv[i + 2],
-                       SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
+                       accepted ? "model family: pixart" : argv[i + 2], program);
     }
     sd_tensor_free(const_cast<sd_tensor_t*>(image));
     sd_dart_exit_free(context);
@@ -396,18 +395,18 @@ void exercise(const char* model, const char* backend, const char* adapter, const
 struct Swap {
     std::string trigger, from, to;
     int when;
-    std::string refused;
     int seen = 0;
+    bool released = false;
 };
 
 void swap_file(sd_log_level_t, const char* text, void* data) {
     auto& swap = *static_cast<Swap*>(data);
     if (std::strstr(text, swap.trigger.c_str()) && ++swap.seen == swap.when) std::filesystem::rename(swap.from, swap.to);
-    if (std::strstr(text, "is not a floating-point")) swap.refused = text;
+    if (std::strstr(text, "DGL released 2 adapters and encoders")) swap.released = true;
 }
 
 // Real weights. The references are procedural patterns.
-void ip_adapter(char** argv, int argc) {
+void ip_adapter(char** argv, int argc, int32_t program, bool parity_only) {
     const char* model = argv[2];
     const char* backend = argv[5];
     const int size = std::atoi(argv[6]);
@@ -443,9 +442,12 @@ void ip_adapter(char** argv, int argc) {
             bytes[1].insert(bytes[1].end(), {20, 60, static_cast<uint8_t>(check ? 230 : 90)});
         }
     const int64_t shape[]{3, kReference, kReference};
-    const sd_tensor_t* references[2];
-    for (int i = 0; i < 2; ++i)
-        references[i] = sd_tensor_create(SD_TENSOR_U8, 3, shape, bytes[i].data(), bytes[i].size());
+    std::unique_ptr<sd_tensor_t, decltype(&sd_tensor_free)> orange(
+        sd_tensor_create(SD_TENSOR_U8, 3, shape, bytes[0].data(), bytes[0].size()), sd_tensor_free);
+    std::unique_ptr<sd_tensor_t, decltype(&sd_tensor_free)> blue(
+        sd_tensor_create(SD_TENSOR_U8, 3, shape, bytes[1].data(), bytes[1].size()), sd_tensor_free);
+    const sd_tensor_t* references[]{orange.get(), blue.get()};
+    CHECK(references[0] && references[1]);
 
     const auto adapted = [&](const char* adapter, int reference, double strength) {
         auto inputs = plain_inputs();
@@ -455,18 +457,22 @@ void ip_adapter(char** argv, int argc) {
         inputs.push_back({"ip_strength", SD_DART_PROGRAM_INPUT_FLOAT, nullptr, 0, strength, nullptr, 0});
         return inputs;
     };
+    const auto save = [&](const char* name, const std::vector<uint8_t>& pixels, int side) {
+        FILE* file = std::fopen((out + "/" + name + ".ppm").c_str(), "wb");
+        CHECK(file);
+        std::fprintf(file, "P6\n%d %d\n255\n", side, side);
+        CHECK(std::fwrite(pixels.data(), 1, pixels.size(), file) == pixels.size());
+        CHECK(std::fclose(file) == 0);
+    };
+    save("reference", bytes[0], kReference);
     const auto render = [&](const char* name, int reference, double strength) {
         const auto started = std::chrono::steady_clock::now();
         std::vector<uint8_t> pixels;
-        CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], reference, strength), &pixels) ==
+        CHECK(run(context, program, adapted(argv[4], reference, strength), &pixels) ==
               SD_STATUS_OK);
         std::printf("%s %.1f s\n", name,
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-        FILE* file = std::fopen((out + "/" + name + ".ppm").c_str(), "wb");
-        CHECK(file);
-        std::fprintf(file, "P6\n%d %d\n255\n", size, size);
-        std::fwrite(pixels.data(), 1, pixels.size(), file);
-        std::fclose(file);
+        save(name, pixels, size);
         return pixels;
     };
     std::printf("memory after plain runs: %.2f GiB\n", footprint_gib());
@@ -474,6 +480,12 @@ void ip_adapter(char** argv, int argc) {
     const double one_adapter = footprint_gib();
     std::printf("memory after one adapter and encoder: %.2f GiB\n", one_adapter);
     CHECK(first != baseline);
+    if (parity_only) {
+        CHECK(render("zero", 0, 0) == baseline);
+        sd_dart_exit_free(context);
+        CHECK(sd_dart_exit_tracked_count() == 0);
+        return;
+    }
     CHECK(render("blue", 1, 0.8) != first);
     CHECK(render("orange-weak", 0, 0.3) != first);
     CHECK(render("orange-again", 0, 0.8) == first);
@@ -491,15 +503,15 @@ void ip_adapter(char** argv, int argc) {
     };
     for (const double cfg : {1.0, 0.0}) {
         const auto plain_pixels = rendered(SD_DART_PROGRAM_PLAIN_TXT2IMG, plain_inputs(), "euler", cfg);
-        CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0.8), "euler", cfg) != plain_pixels);
-        CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0), "euler", cfg) == plain_pixels);
+        CHECK(rendered(program, adapted(argv[4], 0, 0.8), "euler", cfg) != plain_pixels);
+        CHECK(rendered(program, adapted(argv[4], 0, 0), "euler", cfg) == plain_pixels);
     }
     // Another sampler, for both programs.
     image_test::require(sd_opt_set_string(plain.get(), "sample.method", "heun"));
     const auto heun = generate(context, plain.get());
     CHECK(heun != baseline);
     CHECK(rendered(SD_DART_PROGRAM_PLAIN_TXT2IMG, plain_inputs(), "heun", 7) == heun);
-    CHECK(rendered(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[4], 0, 0.8), "heun", 7) != first);
+    CHECK(rendered(program, adapted(argv[4], 0, 0.8), "heun", 7) != first);
     image_test::require(sd_opt_set_string(plain.get(), "sample.method", "euler"));
     // Other paths to the same files are other adapters and encoders.
     for (int copy = 0; copy < 2; ++copy) {
@@ -515,7 +527,7 @@ void ip_adapter(char** argv, int argc) {
         auto inputs = adapted(paths[1].c_str(), 0, 0.8);
         find(inputs, "ip_vision_path").string = paths[0].c_str();
         std::vector<uint8_t> pixels;
-        CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs, &pixels) == SD_STATUS_OK);
+        CHECK(run(context, program, inputs, &pixels) == SD_STATUS_OK);
         CHECK(pixels == first);
         std::printf("memory after %d more: %.2f GiB\n", copy + 1, footprint_gib());
         for (const auto& path : paths) std::filesystem::remove(path);
@@ -535,11 +547,11 @@ void ip_adapter(char** argv, int argc) {
         std::printf("%s %.1f s\n", name, seconds);
         return seconds;
     };
-    timed("1x4096 reference", [&] { CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, extreme) == SD_STATUS_OK); });
+    timed("1x4096 reference", [&] { CHECK(run(context, program, extreme) == SD_STATUS_OK); });
     std::atomic<bool> done{false};
     sd_status_t status = SD_STATUS_OK;
     std::thread worker([&] {
-        status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, extreme);
+        status = run(context, program, extreme);
         done = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -551,7 +563,7 @@ void ip_adapter(char** argv, int argc) {
     CHECK(status == SD_STATUS_CANCELLED);
     sd_tensor_free(const_cast<sd_tensor_t*>(narrow));
     for (int i = 11; i < argc; ++i) {
-        const auto status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, adapted(argv[i], 0, 0.8));
+        const auto status = run(context, program, adapted(argv[i], 0, 0.8));
         char error[4096]{};
         CHECK(status != SD_STATUS_OK && sd_dart_last_error(error, sizeof(error)) > 0);
         std::printf("refused %s (%d)\n", argv[i], status);
@@ -559,45 +571,64 @@ void ip_adapter(char** argv, int argc) {
     CHECK(generate(context, plain.get()) == baseline);
 
     // A file replaced after its header was checked is refused at the load.
-    const auto written = [&](const char* name, const char* source) {
+    const auto written = [&](const char* name, const char* source, bool distinct = false) {
         const std::string path = out + "/" + name;
         std::filesystem::remove(path);
-        std::filesystem::copy_file(source, path);
+        std::error_code link_error;
+        if (!distinct) std::filesystem::create_hard_link(source, path, link_error);
+        if (distinct || link_error) std::filesystem::copy_file(source, path);
         return path;
     };
     // The third run replaces the adapter the second one left loaded, after the
     // program has taken it from the cache.
-    for (int run_index = 0; run_index < 3; ++run_index) {
+    for (int run_index = 0; run_index < 4; ++run_index) {
         const int file = run_index == 1;
         const auto vision = written("swapped-vision.safetensors", argv[3]);
         const auto adapter = written("swapped-adapter.safetensors", argv[4]);
-        const auto replacement = written("replacement.safetensors", argv[9 + file]);
+        const bool same_header = run_index == 3;
+        const auto replacement = written("replacement.safetensors", same_header ? argv[4] : argv[9 + file], same_header);
+        if (same_header)
+            std::filesystem::last_write_time(replacement, std::filesystem::last_write_time(adapter));
         auto inputs = adapted(adapter.c_str(), 0, 0.8);
         find(inputs, "ip_vision_path").string = vision.c_str();
         if (run_index == 2)
-            CHECK(run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs) == SD_STATUS_OK);
+            CHECK(run(context, program, inputs) == SD_STATUS_OK);
         // The vision encoder is swapped once the program starts, and the
         // adapter when the vision encoder is read a second time, for its load.
-        Swap swap = file           ? Swap{"Executing DGL program", replacement, vision, 1}
-                    : run_index == 0 ? Swap{"parse '" + vision + "'", replacement, adapter, 2}
-                                     : Swap{"encode_vision completed", replacement, adapter, 1};
+        Swap swap = file ? Swap{"Executing DGL program", replacement, vision, 1}
+                         : Swap{run_index == 0 ? "parse '" + vision + "'" :
+                                same_header ? "Executing DGL program" : "encode_vision completed",
+                                replacement, adapter, run_index == 0 ? 2 : 1};
         sd_set_log_callback(swap_file, &swap, false);
-        const auto status = run(context, SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG, inputs);
+        const auto status = run(context, program, inputs);
         std::printf("replaced file status %d\n", status);
         CHECK(status == SD_STATUS_LOAD_FAILED);
+        CHECK(swap.seen >= swap.when);
+        if (run_index == 2) CHECK(swap.released);
         sd_set_log_callback(nullptr, nullptr, false);
-        CHECK(swap.refused.find(file ? "vision encoder tensor" : "IP-Adapter tensor") != std::string::npos);
-        std::printf("refused a replaced file: %s", swap.refused.c_str());
+        CHECK(std::strstr(sd_get_last_error(), "file changed during the program run"));
+        std::printf("refused a replaced file: %s\n", sd_get_last_error());
     }
     sd_dart_log_enable();
     CHECK(generate(context, plain.get()) == baseline);
     for (const auto* name : {"swapped-vision.safetensors", "swapped-adapter.safetensors"})
         std::filesystem::remove(out + "/" + name);
 
-    for (const auto* reference : references)
-        sd_tensor_free(const_cast<sd_tensor_t*>(reference));
     sd_dart_exit_free(context);
     CHECK(sd_dart_exit_tracked_count() == 0);
+}
+
+void read_rgb(const char* path, const char* output, int size) {
+    std::unique_ptr<sd_dgl_ctx_t, decltype(&sd_dgl_ctx_free)> context(sd_dgl_ctx_create_once(), sd_dgl_ctx_free);
+    sd_dgl_input_t input{};
+    input.name = "path";
+    input.kind = SD_DGL_INPUT_STRING;
+    input.value.string = path;
+    sd_dgl_result_t* raw = nullptr;
+    CHECK(sd_dgl_run(context.get(), "fn main(path) { return {image = image::load(path)} }", &input, 1, &raw) ==
+          SD_STATUS_OK);
+    std::unique_ptr<sd_dgl_result_t, decltype(&sd_dgl_result_free)> result(raw, sd_dgl_result_free);
+    CHECK(image_test::write_rgb(sd_dgl_result_tensor(result.get(), "image"), output, size));
 }
 
 }  // namespace
@@ -611,16 +642,26 @@ int main(int argc, char** argv) {
         CHECK(sd_dart_program_status_v1(SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG) == SD_STATUS_OK);
         CHECK(sd_dart_program_status_v1(99) == SD_STATUS_INVALID_ARGUMENT);
         check_rendered_adapter_program();
+        CHECK(sd_dart_program_status_v1(SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG) == SD_STATUS_OK);
         return 0;
     }
-    if (std::string(argv[1]) == "ip-adapter") {
+    if (std::string(argv[1]) == "rgb") {
+        CHECK(argc == 5);
+        read_rgb(argv[2], argv[3], std::atoi(argv[4]));
+        return 0;
+    }
+    const std::string mode = argv[1];
+    if (mode == "ip-adapter" || mode == "ip-adapter-plus" || mode == "ip-adapter-plus-parity") {
         CHECK(argc >= 11);
-        ip_adapter(argv, argc);
+        ip_adapter(argv, argc, mode == "ip-adapter" ? SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG
+                                                   : SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG,
+                   mode == "ip-adapter-plus-parity");
         return 0;
     }
-    if (std::string(argv[1]) == "files") {
+    if (std::string(argv[1]) == "files" || std::string(argv[1]) == "plus-files") {
         CHECK(argc >= 7);
-        check_files(argv, argc);
+        check_files(argv, argc, std::string(argv[1]) == "plus-files" ? SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG
+                                                                     : SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG);
         return 0;
     }
     CHECK(argc == 6);
