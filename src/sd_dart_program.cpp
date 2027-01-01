@@ -30,13 +30,23 @@ constexpr char kPlainBody[] =
     "    negative = " SD_DART_ENCODE("negative_prompt") "\n"
     SD_DART_SAMPLE_AND_DECODE;
 
+#define SD_DART_IP_ADAPTER_SAMPLE \
+    "    positive = ip_adapter::apply(" SD_DART_ENCODE("prompt") ", ip_model, ip_positive, strength = ip_strength)\n" \
+    "    negative = ip_adapter::apply(" SD_DART_ENCODE("negative_prompt") ", ip_model, ip_negative, strength = ip_strength)\n" \
+    SD_DART_SAMPLE_AND_DECODE
+
 constexpr char kIpAdapterBody[] =
     "    ip_embedding = encode_vision(ip_vision, ip_reference, pooled = true)\n"
     "    ip_positive = ip_adapter::project(ip_model, ip_embedding)\n"
     "    ip_negative = ip_adapter::project(ip_model, tensor::zeros_like(ip_embedding))\n"
-    "    positive = ip_adapter::apply(" SD_DART_ENCODE("prompt") ", ip_model, ip_positive, strength = ip_strength)\n"
-    "    negative = ip_adapter::apply(" SD_DART_ENCODE("negative_prompt") ", ip_model, ip_negative, strength = ip_strength)\n"
-    SD_DART_SAMPLE_AND_DECODE;
+    SD_DART_IP_ADAPTER_SAMPLE;
+
+constexpr char kIpAdapterPlusBody[] =
+    "    ip_embedding = encode_vision(ip_vision, ip_reference, pooled = false, clip_skip = 2)\n"
+    "    ip_empty = encode_vision(ip_vision, ip_reference, pooled = false, clip_skip = 2, zero_input = true)\n"
+    "    ip_positive = ip_adapter::project(ip_model, ip_embedding)\n"
+    "    ip_negative = ip_adapter::project(ip_model, ip_empty)\n"
+    SD_DART_IP_ADAPTER_SAMPLE;
 
 struct Input {
     const char* name;
@@ -76,8 +86,10 @@ bool describe(int32_t id, SdDartProgram& program, std::vector<Input>& schema) {
             program.body     = kPlainBody;
             return true;
         case SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG:
-            program.families  = {"sd1"};
-            program.body        = kIpAdapterBody;
+        case SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG:
+            program.families   = {"sd1"};
+            program.ip_adapter_plus = id == SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG;
+            program.body        = program.ip_adapter_plus ? kIpAdapterPlusBody : kIpAdapterBody;
             program.check_files = sd_dart_check_ip_adapter_files;
             program.resources = {{"ip_vision", "load_vision_encoder", "ip_vision_path", true},
                                  {"ip_model", "ip_adapter::load", "ip_adapter_path", false}};

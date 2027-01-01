@@ -376,6 +376,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_loader_worker.py -v
           python3 -m unittest discover -s tests -p test_upscaler_wrapper.py -v
           python3 -m unittest discover -s tests -p test_program_runtime.py -v
+          python3 -m unittest discover -s tests -p test_metal_mmap_alignment.py -v
         env:
           SD_RUNTIME_API_TARGET: macos-arm64
           SD_REQUIRE_RUNTIME: "1"

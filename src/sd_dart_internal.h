@@ -2,6 +2,7 @@
 #define SD_DART_INTERNAL_H
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <variant>
@@ -32,6 +33,7 @@ struct SdDartProgram {
     std::vector<std::pair<std::string, std::variant<std::string, int64_t, double>>> values;
     std::vector<std::pair<std::string, const sd_tensor_t*>> tensors;
     const char* body = nullptr;
+    bool ip_adapter_plus = false;
     std::string invalid;  // why the inputs were refused
     // Why the model files are refused for this upstream SDVersion, or empty.
     // Runs before anything is loaded and before the family check.
@@ -46,11 +48,17 @@ class ModelLoader;
 // While one lives, the loaders of this thread check the header they are about
 // to read weights by, as a file can change after the check above.
 struct SdDartCheckedLoads {
-    SdDartCheckedLoads();
+    explicit SdDartCheckedLoads(bool plus = false);
     ~SdDartCheckedLoads();
     SdDartCheckedLoads(const SdDartCheckedLoads&) = delete;
     // Why a load was refused, or empty.
     std::string refusal() const;
+    const bool plus;
+    mutable std::string load_refusal;
+    mutable std::vector<std::function<std::string()>> recheck_files;
+
+private:
+    const SdDartCheckedLoads* previous_;
 };
 // Empty when accepted, or when no program is running.
 std::string sd_dart_check_loaded_weights(const ModelLoader& loader, bool vision);

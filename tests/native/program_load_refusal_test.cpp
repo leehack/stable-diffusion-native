@@ -18,6 +18,8 @@
     } while (0)
 
 ModelLoader::ModelLoader() {}
+ModelLoader::Dependencies ModelLoader::dependencies(bool) const { return {}; }
+bool ModelLoader::read_file_stamp(const std::string&, FileStamp&, bool) { return false; }
 bool starts_with(const std::string& str, const std::string& start) { return str.rfind(start, 0) == 0; }
 bool ends_with(const std::string& str, const std::string& end) {
     return str.size() >= end.size() && str.compare(str.size() - end.size(), end.size(), end) == 0;

@@ -166,6 +166,7 @@ and names typed inputs; no program text or loader argument crosses the API.
 | --- | --- |
 | `SD_DART_PROGRAM_PLAIN_TXT2IMG` | `sd1`, `pixart` |
 | `SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG` | `sd1` |
+| `SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG` | `sd1` |
 
 A run has the progress, cancellation, busy refusal, exit wait, failure state
 and result ownership of `sd_dart_generate_image_v2()`. Context LoRA options,
@@ -183,13 +184,18 @@ opt-in; CI checks its program text.
 A context with `embeddings`, or with a `sampler_rng_type` other than its
 `rng_type`, is refused.
 
+The IP-Adapter programs require matching SD 1.x classic or Plus adapters.
+Plus uses the penultimate hidden states of ViT-H/14 for both the reference
+and a zeroed preprocessed image. Both programs produce the same pixels as a
+plain run at strength zero. See the [upstream qualification notes](docs/upstream_1236_qualification.md)
+for the Plus template used in parity tests.
+
 The IP-Adapter and vision encoder file headers are checked before any weight
-loads: the adapter must be a classic image projection with floating-point
-tensors whose shapes agree and yield at least one token, and the encoder tensors
-must be floating point or quantized. The same checks run again on the header
-each weight load reads, for a file replaced during a call. A context keeps only
-the last adapter and encoder; both pairs are loaded while it switches. A
-reference longer than 4:1 is center-cropped to 4:1.
+loads and again on the header each weight load reads. The programs check file
+identity to refuse replacements during a run, including with cached weights.
+A context keeps the last adapter and encoder and releases the previous pair
+when it switches. A file refusal during execution evicts the cached pair.
+A reference longer than 4:1 is center-cropped to 4:1.
 
 ### Image upscaling
 

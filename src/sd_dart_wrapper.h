@@ -255,6 +255,8 @@ enum sd_dart_program_t {
     SD_DART_PROGRAM_PLAIN_TXT2IMG = 0,
     // IP-Adapter image-prompt conditioning, model family sd1.
     SD_DART_PROGRAM_IP_ADAPTER_SD1_TXT2IMG = 1,
+    // IP-Adapter Plus with penultimate ViT-H/14 states, model family sd1.
+    SD_DART_PROGRAM_IP_ADAPTER_SD1_PLUS_TXT2IMG = 2,
 };
 
 enum sd_dart_program_input_kind_t {
@@ -281,7 +283,7 @@ typedef struct {
 // multiples of what the model needs), steps (int, 1 to 200), seed (int, 0 or
 // more), cfg_scale (float, 0 to 100), method and scheduler (string) and eta
 // (float, 0 to 100). negative_prompt (string) is optional. The IP-Adapter
-// program also requires ip_vision_path and ip_adapter_path (string),
+// programs also require ip_vision_path and ip_adapter_path (string),
 // ip_reference (U8 RGB tensor [3, width, height], each side at most 4096) and
 // ip_strength (float, 0 to 2). A reference more than four times as long as it
 // is wide, or the reverse, is cropped to that ratio around its middle.

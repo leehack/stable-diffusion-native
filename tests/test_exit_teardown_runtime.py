@@ -323,6 +323,21 @@ class ExitTeardownRuntimeTest(unittest.TestCase):
                               timeout=600, errors="replace",
                               env={**os.environ, **SCENARIO_ENV, **load_only})
 
+    @unittest.skipUnless(os.environ.get("SD_IP_ADAPTER_MODEL_DIR"), "needs the pinned SD 1.5 Plus weights")
+    def test_exit_waits_for_a_plus_program(self) -> None:
+        models = Path(os.environ["SD_IP_ADAPTER_MODEL_DIR"])
+        model = models / "sd15.safetensors"
+        env = {**os.environ, **SCENARIO_ENV,
+               "SD_IP_ADAPTER_EXIT_VISION": str(models / "clip-vit-h.safetensors"),
+               "SD_IP_ADAPTER_EXIT_ADAPTER": str(models / "ip-adapter-plus_sd15.safetensors")}
+        self.assertTrue(all(Path(path).is_file() for path in
+                            (model, env["SD_IP_ADAPTER_EXIT_VISION"], env["SD_IP_ADAPTER_EXIT_ADAPTER"])))
+        for backend in ("cpu", "MTL0") if "default" not in self.load_only else ("cpu",):
+            with self.subTest(backend=backend):
+                result = subprocess.run([str(self.binary), "ip-plus-wait", str(model), backend],
+                                        env=env, capture_output=True, text=True, errors="replace", timeout=600)
+                self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
     def test_frees_tracked_upscalers_at_exit(self) -> None:
         from test_upscaler_wrapper import esrgan_shapes, write_safetensors
 

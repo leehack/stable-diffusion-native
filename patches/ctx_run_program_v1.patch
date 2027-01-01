@@ -9,7 +9,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
  #include "sd_dart_internal.h"
  
  #include <algorithm>
-@@ -254,8 +255,128 @@
+@@ -254,8 +255,137 @@
          program.source += "}\n";
          request.execute_program(program);
          control_net = load_control_net;
@@ -53,19 +53,20 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +    struct DartResourceRelease {
 +        dgl::Context& execution;
 +        const uint64_t epoch;
++        bool discard = false;
 +
 +        ~DartResourceRelease() {
 +            const auto adapter = [](const dgl::Context::Resource& resource) {
 +                const auto kind = resource.value.type().kind;
 +                return kind == dgl::Kind::IPAdapter || kind == dgl::Kind::VisionEncoder;
 +            };
-+            if (std::none_of(execution.resources.begin(), execution.resources.end(), [&](const auto& entry) {
++            if (!discard && std::none_of(execution.resources.begin(), execution.resources.end(), [&](const auto& entry) {
 +                    return adapter(entry.second) && entry.second.last_use > epoch;
 +                }))
 +                return;
 +            size_t count = 0;
 +            for (auto it = execution.resources.begin(); it != execution.resources.end();) {
-+                if (adapter(it->second) && it->second.value.idle() && it->second.last_use <= epoch) {
++                if (adapter(it->second) && it->second.value.idle() && (discard || it->second.last_use <= epoch)) {
 +                    it = execution.resources.erase(it);
 +                    ++count;
 +                } else {
@@ -92,8 +93,18 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, spec.invalid);
 +        if (settings.embedding_count)
 +            throw dgl::Error(SD_STATUS_UNSUPPORTED, "programs do not apply context embeddings");
++        const SdDartCheckedLoads checked_loads(spec.ip_adapter_plus);
++        DartResourceRelease release{context.execution, context.execution.resource_epoch};
++        const auto require_stable_weights = [&] {
++            if (const auto refusal = checked_loads.refusal(); !refusal.empty()) {
++                // A replacement may already have populated a runner in the cache.
++                release.discard = true;
++                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
++            }
++        };
 +        if (spec.check_files) {
 +            const auto refusal = spec.check_files(spec, definition.version);
++            require_stable_weights();
 +            if (!refusal.empty())
 +                throw dgl::Error(SD_STATUS_LOAD_FAILED, refusal);
 +        }
@@ -106,18 +117,16 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
 +        auto program = dart_program(settings, definition, spec);
 +        for (const auto& [name, tensor] : spec.tensors)
 +            bind_tensor(program, name, tensor);
-+        const DartResourceRelease release{context.execution, context.execution.resource_epoch};
-+        const SdDartCheckedLoads checked_loads;
 +        auto value  = [&] {
 +            try {
 +                return request.execute_program(program);
 +            } catch (...) {
 +                // A cached component refuses while running, not while loading.
-+                if (checked_loads.refusal().empty())
-+                    throw;
-+                throw dgl::Error(SD_STATUS_LOAD_FAILED, checked_loads.refusal());
++                require_stable_weights();
++                throw;
 +            }
 +        }();
++        require_stable_weights();
 +        auto result = std::make_unique<sd_result_t>();
 +        append_program_image(*result, value, program.source);
 +        context.check_cancelled();
@@ -138,7 +147,7 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
      static GenerationProgram generation_program(GenerationContext& context, const ImageConfig& image, const sd_opt_t* explicit_options, int64_t seed, const VideoConfig* video) {
          auto& model            = context.model;
          const auto& definition = model.definition(context);
-@@ -439,3 +560,17 @@
+@@ -439,3 +569,17 @@
          return SD_STATUS_OK;
      }, SD_STATUS_LOAD_FAILED);
  }
@@ -200,3 +209,33 @@ diff --git a/src/api/generation_program.cpp b/src/api/generation_program.cpp
          clip_vision = std::make_shared<FrozenCLIPVisionEmbedder>(runtime_.backend_for(), model_weights->loader().get_tensor_storage_map(), model_weights);
          runtime_.configure_runner(*clip_vision);
          return runtime_.register_runner_params(runtime_.component, clip_vision);
+diff --git a/src/model_io/safetensors_io.cpp b/src/model_io/safetensors_io.cpp
+--- a/src/model_io/safetensors_io.cpp
++++ b/src/model_io/safetensors_io.cpp
+@@ -215,3 +215,26 @@
++    if (!header_.is_object()) {
++        set_error(error, "safetensors header is not an object");
++        return false;
++    }
++    const auto nonnegative_integer = [](const nlohmann::json& value) {
++        return value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0);
++    };
++    for (const auto& item : header_.items()) {
++        if (item.key() == "__metadata__")
++            continue;
++        const auto& tensor = item.value();
++        const auto dtype = tensor.find("dtype");
++        const auto shape = tensor.find("shape");
++        const auto offsets = tensor.find("data_offsets");
++        if (dtype == tensor.end() || !dtype->is_string() ||
++            shape == tensor.end() || !shape->is_array() || !std::all_of(shape->begin(), shape->end(), nonnegative_integer) ||
++            offsets == tensor.end() || !offsets->is_array() || offsets->size() != 2 ||
++            !std::all_of(offsets->begin(), offsets->end(), nonnegative_integer)) {
++            set_error(error, "invalid safetensors metadata for tensor '" + item.key() + "'");
++            return false;
++        }
++    }
++
+     if (metadata != nullptr) {
+         metadata->clear();
+         auto metadata_item = header_.find("__metadata__");
