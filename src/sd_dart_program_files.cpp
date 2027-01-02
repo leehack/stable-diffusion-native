@@ -14,6 +14,8 @@
 
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
+#include "model_io/gguf_io.h"
+#include "model_io/gguf_reader_ext.h"
 #include "model_loader.h"
 
 namespace {
@@ -107,15 +109,37 @@ std::string check_classic_projection(const String2TensorStorage& tensors, const 
     return "";
 }
 
-std::string check_plus_projection(const String2TensorStorage& tensors, const std::string& prefix) {
+bool has_plus_latent_shape(const ModelLoader& loader, const TensorStorage& latents) {
+    if ((latents.n_dims != 2 && latents.n_dims != 3) || latents.ne[2] != 1) return false;
+    const auto dim = latents.ne[0];
+    const auto queries = latents.ne[1];
+    const auto path = loader.file_path(latents.file_id);
+    if (!is_gguf_file(path))
+        return latents.n_dims == 3 && dim > 0 && dim % 64 == 0 && dim <= INT64_MAX / 2 && queries > 0;
+
+    if (dim != 768 || queries != 16) return false;
+    // ggml strips all trailing singleton axes. Read the declared rank so a
+    // rank-four GGUF tensor cannot pass as a rank-two one.
+    GGUFReader header;
+    if (!header.load(path) || latents.offset < header.data_offset()) return false;
+    const auto offset = latents.offset - header.data_offset();
+    const auto& tensors = header.tensors();
+    const auto entry = std::find_if(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+        return tensor.offset == offset && (tensor.name == "image_proj.latents" || tensor.name == latents.name);
+    });
+    if (entry == tensors.end()) return false;
+    const auto& shape = entry->shape;
+    return (shape.size() == 2 || (shape.size() == 3 && shape[2] == 1)) && shape[0] == dim && shape[1] == queries;
+}
+
+std::string check_plus_projection(const ModelLoader& loader, const std::string& prefix) {
+    const auto& tensors = loader.get_tensor_storage_map();
     const auto latents = tensors.find(prefix + "latents");
     if (latents == tensors.end() || tensors.count(prefix + "proj.weight"))
         return "the IP-Adapter file has no Plus image projection";
-    const auto dim = latents->second.ne[0];
-    const auto queries = latents->second.ne[1];
-    if (latents->second.n_dims != 3 || dim <= 0 || dim % 64 != 0 || dim > INT64_MAX / 2 ||
-        queries <= 0 || latents->second.ne[2] != 1)
+    if (!has_plus_latent_shape(loader, latents->second))
         return "the IP-Adapter Plus image projection has invalid latent dimensions";
+    const auto dim = latents->second.ne[0];
     if (!has_shape(tensors, prefix + "proj_in.weight", {kClipHiddenWidth, dim}) ||
         !has_shape(tensors, prefix + "proj_in.bias", {dim}) ||
         !has_shape(tensors, prefix + "proj_out.weight", {dim, kSd1ContextWidth}) ||
@@ -174,7 +198,7 @@ int64_t sd1_attention_width(const std::string& layer) {
 std::string check_adapter(const ModelLoader& loader, bool plus) {
     const auto& tensors = loader.get_tensor_storage_map();
     const std::string projection = kImageProjection;
-    const auto reason = plus ? check_plus_projection(tensors, projection) : check_classic_projection(tensors, projection);
+    const auto reason = plus ? check_plus_projection(loader, projection) : check_classic_projection(tensors, projection);
     if (!reason.empty()) return reason;
 
     int layers = 0;
