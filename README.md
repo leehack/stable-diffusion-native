@@ -190,6 +190,14 @@ and a zeroed preprocessed image. Both programs produce the same pixels as a
 plain run at strength zero. See the [upstream qualification notes](docs/upstream_1236_qualification.md)
 for the Plus template used in parity tests.
 
+Plus accepts floating-point GGUF adapters with `latents` shaped `[768, 16]`
+or `[768, 16, 1]` in GGML axis order. Both shapes represent one batch of
+16 tokens. Use an unchanged-type or F16 conversion of the SD 1.5 Plus
+safetensors adapter. The program refuses quantized adapter weights before
+loading them. Consumers can gate this format on the pinned owner release
+that includes it and use `sd_dart_program_status_v1()` to check whether the
+Plus program is available.
+
 The IP-Adapter and vision encoder file headers are checked before any weight
 loads and again on the header each weight load reads. The programs check file
 identity to refuse replacements during a run, including with cached weights.

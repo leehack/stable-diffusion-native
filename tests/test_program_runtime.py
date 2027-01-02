@@ -125,8 +125,11 @@ def file_cases(directory):
         write_tensors(vision, vision_tensors(dtype))
         cases.append((adapter, vision, "-"))
     adapter, vision = cases[0][0], cases[0][1]
+    gguf_adapter = directory / "adapter-F16.gguf"
+    write_gguf(gguf_adapter, {name: (shape[::-1], 1) for name, (_, shape) in adapter_tensors().items()})
+    cases.append((gguf_adapter, vision, "-"))
     quantized = directory / "vision-Q8_0.gguf"
-    write_q8_gguf(quantized, "vision_model.encoder.layers.0.self_attn.k_proj.weight", 32, 32)
+    write_gguf(quantized, {"vision_model.encoder.layers.0.self_attn.k_proj.weight": ((32, 32), 8)})
     cases.append((adapter, quantized, "-"))
     cases += [(path, vision, reason) for path, reason in bad_adapters(directory)]
     for name, tensor in (("key-I32", ("I32", (32, 32))), ("key-I64", ("I64", (32, 32)))):
@@ -210,6 +213,8 @@ def plus_file_cases(directory):
     bad_adapter("orphan-value", "inconsistent shapes", {**good, "ip_adapter.3.to_v_ip.weight": (320, 768)})
     bad_adapter("wrong-kv-width", "inconsistent shapes", {
         **good, "ip_adapter.1.to_k_ip.weight": (640, 768), "ip_adapter.1.to_v_ip.weight": (640, 768)})
+    bad_adapter("flat-safetensors", "invalid latent dimensions", {
+        **plus_adapter_tensors(dim=768), "image_proj.latents": (16, 768)})
     for name, payload in (("malformed", b"\x05\x00\x00\x00\x00\x00\x00\x00{...."),
                           ("truncated", adapter.read_bytes()[:-1])):
         path = directory / f"plus-{name}.safetensors"
@@ -239,12 +244,46 @@ def plus_file_cases(directory):
     return cases
 
 
-def write_q8_gguf(path, name, columns, rows):
-    name = name.encode()
-    header = b"GGUF" + struct.pack("<IQQ", 3, 1, 0) + struct.pack("<Q", len(name)) + name
-    header += struct.pack("<IQQIQ", 2, columns, rows, 8, 0)
-    # A Q8_0 block is a float scale and 32 values.
-    path.write_bytes(header + bytes(-len(header) % 32 + rows * columns // 32 * 36))
+def write_gguf(path, tensors):
+    """Zero-filled GGUF tensors with their declared GGML axis order."""
+    header = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0))
+    offset = 0
+    for name, (shape, kind) in tensors.items():
+        name = name.encode()
+        header += struct.pack("<Q", len(name)) + name
+        header += struct.pack("<I", len(shape))
+        header += struct.pack(f"<{len(shape)}QIQ", *shape, kind, offset)
+        count = math.prod(shape)
+        size = count * 2 if kind == 1 else count // 32 * 34  # F16 or Q8_0.
+        offset += size + (-size % 32)
+    with path.open("wb") as stream:
+        stream.write(header + bytes(-len(header) % 32))
+        stream.truncate(stream.tell() + offset)
+
+
+def plus_gguf_cases(directory, vision):
+    def tensors(width):
+        return {name: (shape[::-1], 1) for name, shape in plus_adapter_tensors(dim=width).items()}
+
+    latent = "image_proj.latents"
+    invalid = "invalid latent dimensions"
+    cases = (
+        ("collapsed", (768, 16), 768, "-"),
+        ("batch-one", (768, 16, 1), 768, "-"),
+        ("width", (64, 16), 64, invalid),
+        ("tokens", (768, 15), 768, invalid),
+        ("batches", (768, 16, 2), 768, invalid),
+        ("rank-one", (768,), 768, invalid),
+        ("rank-four", (768, 16, 1, 1), 768, invalid),
+    )
+    for name, shape, width, reason in cases:
+        path = directory / f"plus-{name}.gguf"
+        write_gguf(path, {**tensors(width), latent: (shape, 1)})
+        yield path, vision, reason
+    quantized = directory / "plus-quantized.gguf"
+    write_gguf(quantized, {**tensors(768), "image_proj.layers.0.0.to_q.weight": ((768, 768), 8),
+                          latent: ((768, 16), 1)})
+    yield quantized, vision, "not a floating-point tensor"
 
 
 def randomize(model):
@@ -377,6 +416,12 @@ class ProgramRuntimeTest(unittest.TestCase):
         self.run_binary("plus-files", str(self.model), "cpu", *(str(value) for case in cases for value in case))
         adapter, vision, _ = cases[0]
         self.run_binary("files", str(self.model), "cpu", str(adapter), str(vision), "no classic image projection")
+
+    def test_plus_gguf_latents_are_checked_before_they_load(self):
+        vision = self.binary.parent / "plus-gguf-vision.safetensors"
+        write_tensors(vision, plus_vision_tensors(), sparse=True)
+        cases = plus_gguf_cases(self.binary.parent, vision)
+        self.run_binary("plus-files", str(self.model), "cpu", *(str(value) for case in cases for value in case))
 
     def test_model_files_are_checked_before_they_load(self):
         arguments = [str(value) for case in file_cases(self.binary.parent) for value in case]

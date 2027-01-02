@@ -7,6 +7,7 @@
 
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
+#include "model_io/gguf_io.h"
 #include "model_loader.h"
 
 #define CHECK(condition)                                        \
@@ -20,6 +21,9 @@
 ModelLoader::ModelLoader() {}
 ModelLoader::Dependencies ModelLoader::dependencies(bool) const { return {}; }
 bool ModelLoader::read_file_stamp(const std::string&, FileStamp&, bool) { return false; }
+std::string ModelLoader::file_path(FileId) const { std::abort(); }
+bool is_gguf_file(const std::string&) { std::abort(); }
+void log_printf(sd_log_level_t, const char*, int, const char*, ...) { std::abort(); }
 bool starts_with(const std::string& str, const std::string& start) { return str.rfind(start, 0) == 0; }
 bool ends_with(const std::string& str, const std::string& end) {
     return str.size() >= end.size() && str.compare(str.size() - end.size(), end.size(), end) == 0;
